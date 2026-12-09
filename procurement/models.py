@@ -4,6 +4,7 @@ from workflows.models import WorkflowAbstractModel
 
 class Indent(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='indents')
     type = models.CharField(max_length=50) # 'material', 'service', 'amc'
     tower = models.CharField(max_length=50)
     floor = models.CharField(max_length=50)
@@ -23,9 +24,12 @@ class Indent(WorkflowAbstractModel):
 
     class Meta:
         db_table = 'indents'
+        verbose_name = 'Indent / Requisition'
+        verbose_name_plural = 'Indents / Requisitions'
 
 class PurchaseOrder(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='purchase_orders')
     type = models.CharField(max_length=50) # 'po', 'wo', 'amc'
     vendor = models.CharField(max_length=50)
     vendor_name = models.CharField(max_length=255)
@@ -45,9 +49,12 @@ class PurchaseOrder(WorkflowAbstractModel):
 
     class Meta:
         db_table = 'purchase_orders'
+        verbose_name = 'Purchase Order (PO)'
+        verbose_name_plural = 'Purchase Orders (POs)'
 
 class Invoice(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='invoices')
     vendor_id = models.CharField(max_length=50)
     vendor_name = models.CharField(max_length=255)
     invoice_number = models.CharField(max_length=100)
@@ -66,9 +73,12 @@ class Invoice(WorkflowAbstractModel):
 
     class Meta:
         db_table = 'invoices'
+        verbose_name = 'Invoice'
+        verbose_name_plural = 'Invoices'
 
 class RFQ(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='rfqs')
     title = models.CharField(max_length=255)
     category = models.CharField(max_length=100)
     tower = models.CharField(max_length=50)
@@ -85,14 +95,20 @@ class RFQ(WorkflowAbstractModel):
     bidding_type = models.CharField(max_length=50, default='standard') # standard, minimum_bid, reverse_auction, upward_auction
     reserve_price = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
     auction_end_time = models.DateTimeField(null=True, blank=True)
+    tender_end_time = models.DateTimeField(null=True, blank=True)
+    auction_duration_minutes = models.IntegerField(null=True, blank=True)
+    quotes_unlocked = models.BooleanField(default=False)
     
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         db_table = 'rfqs'
+        verbose_name = 'RFQ'
+        verbose_name_plural = 'RFQs'
 
 class Budget(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='budgets')
     fy = models.CharField(max_length=50)
     type = models.CharField(max_length=50) # 'opex', 'capex'
     tower = models.CharField(max_length=50)
@@ -113,6 +129,7 @@ class Budget(WorkflowAbstractModel):
 
 class Expense(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='expenses')
     category = models.CharField(max_length=100)
     amount = models.DecimalField(max_digits=15, decimal_places=2, default=0.00)
     date = models.DateField()
@@ -131,6 +148,7 @@ class Expense(WorkflowAbstractModel):
 
 class PaymentProposal(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='payment_proposals')
     vendor_name = models.CharField(max_length=255)
     vendor_id = models.CharField(max_length=50)
     invoices = models.JSONField(default=list)
@@ -150,6 +168,7 @@ class PaymentProposal(WorkflowAbstractModel):
 
 class Quotation(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='quotations')
     rfq_id = models.CharField(max_length=50)
     vendor_id = models.CharField(max_length=50)
     vendor_name = models.CharField(max_length=255)
@@ -200,6 +219,8 @@ class ItemCategory(models.Model):
 
     class Meta:
         db_table = 'item_categories'
+        verbose_name = 'Item Category'
+        verbose_name_plural = 'Item Categories'
 
     def __str__(self):
         return f"{self.name} ({self.code})"
@@ -219,4 +240,33 @@ class BudgetRevisionLog(models.Model):
 
     def __str__(self):
         return f"Revision for {self.budget_id} ({self.previous_allocation} -> {self.new_allocation})"
+
+
+class Auction(models.Model):
+    id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='auctions')
+    title = models.CharField(max_length=255)
+    rfq_id = models.CharField(max_length=50, blank=True, null=True)
+    auction_mode = models.CharField(max_length=20, default='upward')  # upward | reverse
+    status = models.CharField(max_length=20, default='scheduled')  # scheduled | live | paused | closed | awarded
+    start_time = models.DateTimeField()
+    end_time = models.DateTimeField()
+    reserve_price = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
+    min_bid_step = models.DecimalField(max_digits=15, decimal_places=2, default=0.00)
+    auto_extend_minutes = models.IntegerField(default=2)
+    vendors = models.JSONField(default=list)
+    winner_vendor_id = models.CharField(max_length=50, blank=True, null=True)
+    winner_vendor_name = models.CharField(max_length=255, blank=True, null=True)
+    winning_amount = models.DecimalField(max_digits=15, decimal_places=2, null=True, blank=True)
+    started_by = models.CharField(max_length=255, blank=True, null=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'auctions'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.id} - {self.title} ({self.status})"
 

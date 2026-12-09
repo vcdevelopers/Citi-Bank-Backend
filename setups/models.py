@@ -37,3 +37,13 @@ class InventoryMasterField(models.Model):
     class Meta:
         db_table = 'inventory_master_fields'
         unique_together = ('field_type', 'value')
+
+
+class TenderingConfig(models.Model):
+    site = models.OneToOneField('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='tendering_config')
+    sealed_bidding_enabled = models.BooleanField(default=False)
+    tender_open_code = models.CharField(max_length=128, blank=True, default='')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'tendering_configs'

@@ -2,6 +2,7 @@ from django.db import models
 
 class Vendor(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='vendors')
     name = models.CharField(max_length=255)
     type = models.CharField(max_length=50) # 'material', 'service', 'amc', 'soft_services'
     category = models.CharField(max_length=100)
@@ -28,6 +29,7 @@ class Vendor(models.Model):
 
 class RateContract(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='rate_contracts')
     vendor = models.CharField(max_length=255)
     vendor_id = models.CharField(max_length=50)
     type = models.CharField(max_length=50)

@@ -4,6 +4,7 @@ from .models import (
     PurchaseOrder,
     Invoice,
     RFQ,
+    Auction,
     Budget,
     Expense,
     PaymentProposal,
@@ -18,6 +19,7 @@ from .models import (
 class IndentAdmin(admin.ModelAdmin):
     list_display = (
         'id',
+        'site',
         'type',
         'category',
         'status',
@@ -27,7 +29,7 @@ class IndentAdmin(admin.ModelAdmin):
         'priority',
         'created_at',
     )
-    list_filter = ('status', 'approval_level', 'category', 'requisition_type', 'priority')
+    list_filter = ('site', 'status', 'approval_level', 'category', 'requisition_type', 'priority')
     search_fields = ('id', 'category', 'justification', 'current_approver', 'created_by')
     readonly_fields = ('created_at',)
 
@@ -36,6 +38,7 @@ class IndentAdmin(admin.ModelAdmin):
 class PurchaseOrderAdmin(admin.ModelAdmin):
     list_display = (
         'id',
+        'site',
         'type',
         'vendor_name',
         'status',
@@ -45,7 +48,7 @@ class PurchaseOrderAdmin(admin.ModelAdmin):
         'net_value',
         'created_at',
     )
-    list_filter = ('status', 'approval_level', 'category')
+    list_filter = ('site', 'status', 'approval_level', 'category')
     search_fields = ('id', 'vendor_name', 'linked_rfq', 'current_approver', 'created_by')
     readonly_fields = ('created_at',)
 
@@ -54,6 +57,7 @@ class PurchaseOrderAdmin(admin.ModelAdmin):
 class InvoiceAdmin(admin.ModelAdmin):
     list_display = (
         'invoice_number',
+        'site',
         'vendor_name',
         'po_id',
         'total_amount',
@@ -64,7 +68,7 @@ class InvoiceAdmin(admin.ModelAdmin):
         'due_date',
         'created_at',
     )
-    list_filter = ('status', 'matching_status', 'approval_level')
+    list_filter = ('site', 'status', 'matching_status', 'approval_level')
     search_fields = ('invoice_number', 'vendor_name', 'po_id', 'grn_id', 'created_by')
     readonly_fields = ('created_at',)
 
@@ -73,6 +77,7 @@ class InvoiceAdmin(admin.ModelAdmin):
 class RFQAdmin(admin.ModelAdmin):
     list_display = (
         'id',
+        'site',
         'title',
         'category',
         'bidding_type',
@@ -82,7 +87,7 @@ class RFQAdmin(admin.ModelAdmin):
         'bid_due_date',
         'created_at',
     )
-    list_filter = ('status', 'bidding_type', 'category')
+    list_filter = ('site', 'status', 'bidding_type', 'category')
     search_fields = ('id', 'title', 'category', 'linked_pr', 'created_by')
     readonly_fields = ('created_at',)
 
@@ -188,3 +193,11 @@ class BudgetRevisionLogAdmin(admin.ModelAdmin):
     list_display = ('id', 'budget', 'previous_allocation', 'new_allocation', 'updated_by', 'created_at')
     search_fields = ('budget__gl_code', 'updated_by', 'remarks')
     readonly_fields = ('created_at',)
+
+
+@admin.register(Auction)
+class AuctionAdmin(admin.ModelAdmin):
+    list_display = ('id', 'title', 'auction_mode', 'status', 'start_time', 'end_time', 'reserve_price', 'site', 'created_at')
+    list_filter = ('auction_mode', 'status', 'site')
+    search_fields = ('id', 'title', 'rfq_id', 'winner_vendor_name', 'created_by')
+    readonly_fields = ('created_at', 'started_at')

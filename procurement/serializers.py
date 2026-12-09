@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Indent, PurchaseOrder, Invoice, RFQ, Budget, Expense, PaymentProposal
+from .models import Indent, PurchaseOrder, Invoice, RFQ, Budget, Expense, PaymentProposal, Auction
 
 class IndentSerializer(serializers.ModelSerializer):
     class Meta:
@@ -73,4 +73,10 @@ class BudgetRevisionLogSerializer(serializers.ModelSerializer):
 class BidLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = BidLog
+        fields = '__all__'
+
+
+class AuctionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Auction
         fields = '__all__'

@@ -191,8 +191,29 @@ class ReportsDataView(APIView):
 
     def get(self, request):
         try:
+            user = request.user
+            is_super_admin = getattr(user, 'role', '') == 'super_admin'
+            profile = getattr(user, 'profile', None)
+            site_id = request.query_params.get('site_id') if is_super_admin else getattr(profile, 'site_id', None)
+
+            po_qs = PurchaseOrder.objects.all()
+            budget_qs = Budget.objects.all()
+            item_qs = Item.objects.all()
+            exp_qs = Expense.objects.all()
+
+            if site_id:
+                po_qs = po_qs.filter(site_id=site_id)
+                budget_qs = budget_qs.filter(site_id=site_id)
+                item_qs = item_qs.filter(site_id=site_id)
+                exp_qs = exp_qs.filter(site_id=site_id)
+            elif not is_super_admin:
+                po_qs = po_qs.none()
+                budget_qs = budget_qs.none()
+                item_qs = item_qs.none()
+                exp_qs = exp_qs.none()
+
             # 1. Spend by Category
-            category_res = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).values('category').annotate(
+            category_res = po_qs.filter(status__in=['approved', 'active', 'completed']).values('category').annotate(
                 value=Sum('total_value')
             ).order_by('-value')
             
@@ -218,7 +239,7 @@ class ReportsDataView(APIView):
                 })
 
             # 2. Tower-wise Spend
-            tower_res = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).values('tower', 'category').annotate(
+            tower_res = po_qs.filter(status__in=['approved', 'active', 'completed']).values('tower', 'category').annotate(
                 spend=Sum('total_value')
             )
             
@@ -247,8 +268,8 @@ class ReportsDataView(APIView):
             vendors = Vendor.objects.all()
             vendor_performance = []
             for v in vendors[:5]:
-                # Calculate spend for this vendor
-                v_spend = float(PurchaseOrder.objects.filter(vendor=v.id, status__in=['approved', 'active', 'completed']).aggregate(s=Sum('total_value'))['s'] or 0.0)
+                # Calculate spend for this vendor (site-isolated)
+                v_spend = float(po_qs.filter(vendor=v.id, status__in=['approved', 'active', 'completed']).aggregate(s=Sum('total_value'))['s'] or 0.0)
                 sla_pct = int(float(v.sla_rating) * 20)
                 vendor_performance.append({
                     'vendor': v.name,
@@ -265,14 +286,14 @@ class ReportsDataView(APIView):
             months_names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
             monthly_actuals = {m: 0.0 for m in months_names}
             
-            pos = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed'])
+            pos = po_qs.filter(status__in=['approved', 'active', 'completed'])
             for p in pos:
                 if p.start_date:
                     m_name = p.start_date.strftime('%b')
                     if m_name in monthly_actuals:
                         monthly_actuals[m_name] += float(p.total_value)
                         
-            exps = Expense.objects.all()
+            exps = exp_qs
             for e in exps:
                 if e.date:
                     m_name = e.date.strftime('%b')
@@ -280,7 +301,7 @@ class ReportsDataView(APIView):
                         monthly_actuals[m_name] += float(e.amount)
             
             # Budget monthly calculation
-            total_annual_budget = float(Budget.objects.aggregate(b=Sum('annual_budget'))['b'] or 0.0)
+            total_annual_budget = float(budget_qs.aggregate(b=Sum('annual_budget'))['b'] or 0.0)
             monthly_budget_calculated = round(total_annual_budget / 12) if total_annual_budget > 0 else 0
             
             # Construct spend data
@@ -293,14 +314,14 @@ class ReportsDataView(APIView):
                     })
 
             # 5. Inventory Value Trend
-            items_list = Item.objects.all()
+            items_list = item_qs
             current_val = sum(float(i.current_stock) * float(i.unit_price) for i in items_list)
             # Use real current stock valuation for current month, older months are 0 if no historical data exists
             current_month = datetime.now().strftime('%b')
             inventory_trend = [{'month': current_month, 'value': current_val}] if current_val > 0 else []
 
             # 6. Budget Stats
-            budget_stats = Budget.objects.aggregate(
+            budget_stats = budget_qs.aggregate(
                 budget=Sum('annual_budget'),
                 actual=Sum('actual')
             )
@@ -311,9 +332,9 @@ class ReportsDataView(APIView):
 
             # 7. Inventory Stats
             current_inventory_value = current_val
-            total_skus = Item.objects.count()
-            low_stock_items = Item.objects.filter(current_stock__lte=F('min_stock_level')).count()
-            dead_stock_items = Item.objects.filter(current_stock=0).count()
+            total_skus = item_qs.count()
+            low_stock_items = item_qs.filter(current_stock__lte=F('min_stock_level')).count()
+            dead_stock_items = item_qs.filter(current_stock=0).count()
 
             # 8. Dynamic Periods
             current_date = datetime.now()
@@ -361,12 +382,21 @@ class ReportsExportView(APIView):
 
     def get(self, request, reportId):
         try:
+            user = request.user
+            is_super_admin = getattr(user, 'role', '') == 'super_admin'
+            profile = getattr(user, 'profile', None)
+            site_id = request.query_params.get('site_id') if is_super_admin else getattr(profile, 'site_id', None)
+
             format = request.query_params.get('format', 'xlsx')
             data = []
             columns = []
             
             if reportId == 'spend':
                 pos = PurchaseOrder.objects.all().order_by('id')
+                if site_id:
+                    pos = pos.filter(site_id=site_id)
+                elif not is_super_admin:
+                    pos = pos.none()
                 data = [{
                     'PO ID': p.id,
                     'Vendor Name': p.vendor_name,
@@ -417,6 +447,10 @@ class ReportsExportView(APIView):
                 ]
             elif reportId == 'inventory':
                 items = Item.objects.all().order_by('id')
+                if site_id:
+                    items = items.filter(site_id=site_id)
+                elif not is_super_admin:
+                    items = items.none()
                 data = [{
                     'Item ID': item.id,
                     'Item Name': item.name,
@@ -443,6 +477,10 @@ class ReportsExportView(APIView):
                 ]
             elif reportId == 'po':
                 pos = PurchaseOrder.objects.filter(type='po').order_by('id')
+                if site_id:
+                    pos = pos.filter(site_id=site_id)
+                elif not is_super_admin:
+                    pos = pos.none()
                 data = [{
                     'Order ID': p.id,
                     'Vendor Name': p.vendor_name,
@@ -562,8 +600,22 @@ class AIInsightsView(APIView):
 
     def get(self, request):
         try:
-            po_count = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).count()
-            item_count = Item.objects.count()
+            user = request.user
+            is_super_admin = getattr(user, 'role', '') == 'super_admin'
+            profile = getattr(user, 'profile', None)
+            site_id = request.query_params.get('site_id') if is_super_admin else getattr(profile, 'site_id', None)
+
+            po_qs = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed'])
+            item_qs = Item.objects.all()
+            if site_id:
+                po_qs = po_qs.filter(site_id=site_id)
+                item_qs = item_qs.filter(site_id=site_id)
+            elif not is_super_admin:
+                po_qs = po_qs.none()
+                item_qs = item_qs.none()
+
+            po_count = po_qs.count()
+            item_count = item_qs.count()
             vendor_count = Vendor.objects.count()
             
             if po_count < 3 or item_count < 3 or vendor_count < 3:
@@ -576,7 +628,7 @@ class AIInsightsView(APIView):
                 
             insights = []
             
-            top_cat = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).values('category').annotate(s=Sum('total_value')).order_by('-s').first()
+            top_cat = po_qs.values('category').annotate(s=Sum('total_value')).order_by('-s').first()
             if top_cat:
                 insights.append({
                     'id': '1',
@@ -658,4 +710,108 @@ class AIInsightsView(APIView):
             })
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class VendorDashboardView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from procurement.models import RFQ, Quotation, PurchaseOrder, Invoice, Auction
+        from vendors.models import Vendor
+        from django.db.models import Q
+
+        user = request.user
+        vendor_obj = Vendor.objects.filter(email__iexact=user.email).first()
+        v_id = str(vendor_obj.id) if vendor_obj else str(user.id)
+        v_name = vendor_obj.name if vendor_obj else (getattr(user, 'name', '') or user.email)
+
+        # 1. Invited RFQs
+        rfqs_qs = RFQ.objects.all().order_by('-created_at')
+        if vendor_obj and vendor_obj.site_id:
+            rfqs_qs = rfqs_qs.filter(Q(site_id=vendor_obj.site_id) | Q(site__isnull=True))
+        invited_rfqs = []
+        for r in rfqs_qs:
+            v_list = r.vendors or []
+            if any(
+                (isinstance(v, dict) and (str(v.get('vendor_id') or v.get('vendorId') or '') == v_id or (v.get('vendor_name') or '').strip().lower() == v_name.strip().lower()))
+                for v in v_list
+            ):
+                invited_rfqs.append({
+                    'id': r.id,
+                    'title': r.title,
+                    'category': r.category,
+                    'status': r.status,
+                    'bid_due_date': r.bid_due_date,
+                    'bidding_type': r.bidding_type,
+                })
+
+        # 2. My Quotations
+        my_quotes_qs = Quotation.objects.filter(Q(vendor_id=v_id) | Q(created_by__iexact=user.email)).order_by('-created_at')
+        my_quotes = [{
+            'id': q.id,
+            'rfq_id': q.rfq_id,
+            'total_cost': float(q.total_cost or 0),
+            'status': q.status,
+            'created_at': q.created_at,
+        } for q in my_quotes_qs[:10]]
+
+        # 3. Live / Invited Auctions
+        auctions_qs = Auction.objects.all().order_by('-created_at')
+        if vendor_obj and vendor_obj.site_id:
+            auctions_qs = auctions_qs.filter(Q(site_id=vendor_obj.site_id) | Q(site__isnull=True))
+        my_auctions = []
+        for a in auctions_qs:
+            v_list = a.vendors or []
+            if not v_list or any(isinstance(v, dict) and str(v.get('vendor_id') or v.get('vendorId') or '') == v_id for v in v_list):
+                my_auctions.append({
+                    'id': a.id,
+                    'title': a.title,
+                    'auction_mode': a.auction_mode,
+                    'status': a.status,
+                    'end_time': a.end_time,
+                })
+
+        # 4. My Purchase Orders
+        my_pos_qs = PurchaseOrder.objects.filter(Q(vendor=v_id) | Q(vendor_name__iexact=v_name)).order_by('-created_at')
+        total_po_value = sum(float(p.net_value or p.total_value or 0) for p in my_pos_qs)
+        my_pos = [{
+            'id': p.id,
+            'net_value': float(p.net_value or p.total_value or 0),
+            'status': p.status,
+            'start_date': p.start_date,
+        } for p in my_pos_qs[:10]]
+
+        # 5. My Invoices
+        my_invs_qs = Invoice.objects.filter(Q(vendor_id=v_id) | Q(vendor_name__iexact=v_name)).order_by('-created_at')
+        total_invoiced = sum(float(i.total_amount or 0) for i in my_invs_qs)
+        my_invs = [{
+            'id': i.id,
+            'po_id': i.po_id,
+            'total_amount': float(i.total_amount or 0),
+            'status': i.status,
+        } for i in my_invs_qs[:10]]
+
+        return Response({
+            'vendor': {
+                'id': v_id,
+                'name': v_name,
+                'email': user.email,
+                'category': getattr(vendor_obj, 'category', '') if vendor_obj else '',
+                'status': getattr(vendor_obj, 'status', 'active') if vendor_obj else 'active',
+            },
+            'stats': {
+                'invited_rfqs': len(invited_rfqs),
+                'submitted_quotes': my_quotes_qs.count(),
+                'live_auctions': sum(1 for a in my_auctions if a['status'] == 'live'),
+                'purchase_orders': my_pos_qs.count(),
+                'total_po_value': total_po_value,
+                'invoices': my_invs_qs.count(),
+                'total_invoiced': total_invoiced,
+            },
+            'recent_rfqs': invited_rfqs[:5],
+            'recent_quotes': my_quotes[:5],
+            'recent_auctions': my_auctions[:5],
+            'recent_pos': my_pos[:5],
+            'recent_invoices': my_invs[:5],
+        })
 

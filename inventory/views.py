@@ -15,14 +15,48 @@ from .serializers import (
     ItemSerializer, GRNSerializer, StockTransferSerializer,
     MaterialIssueSerializer, ScrapDisposalSerializer
 )
+from django.db.models import Q
 from utils.exporter import export_data
 from utils.importer import parse_uploaded_file
 from utils.db_logger import log_export, log_import_start, log_import_failed_row, log_import_end
+from utils.site_isolation import SiteIsolationMixin
 
 class ItemViewSet(viewsets.ModelViewSet):
     queryset = Item.objects.all()
     serializer_class = ItemSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
+
+    def get_queryset(self):
+        user = self.request.user
+        if not user or not user.is_authenticated:
+            return Item.objects.none()
+
+        # Return all catalog items so the dropdown always displays data across all sites as requested
+        site_id = None
+        if hasattr(self.request, 'query_params'):
+            site_id = self.request.query_params.get('site_id') or self.request.query_params.get('site')
+        elif hasattr(self.request, 'GET'):
+            site_id = self.request.GET.get('site_id') or self.request.GET.get('site')
+
+        if site_id:
+            return Item.objects.filter(Q(site_id=site_id) | Q(site__isnull=True)).order_by('name')
+
+        return Item.objects.all().order_by('name')
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        extra_kwargs = {}
+        if getattr(user, 'role', None) == 'super_admin':
+            req_site = self.request.data.get('site_id') or self.request.data.get('site')
+            if req_site:
+                extra_kwargs['site_id'] = req_site
+            else:
+                extra_kwargs['site'] = None
+        else:
+            profile = getattr(user, 'profile', None)
+            if profile and profile.site_id:
+                extra_kwargs['site_id'] = profile.site_id
+        serializer.save(**extra_kwargs)
 
     @action(detail=False, methods=['get'], url_path='export')
     def export(self, request):
@@ -149,7 +183,7 @@ from .serializers import ProductInspectionSerializer
 from .models import ProductInspection
 from django.utils import timezone
 
-class ProductInspectionViewSet(viewsets.ModelViewSet):
+class ProductInspectionViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = ProductInspection.objects.all().order_by('-created_at')
     serializer_class = ProductInspectionSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
@@ -162,7 +196,27 @@ class ProductInspectionViewSet(viewsets.ModelViewSet):
             po = PurchaseOrder.objects.filter(id=po_id).first()
             if po:
                 vendor_name = po.vendor_name
-        serializer.save(vendor_name=vendor_name, status='pending')
+
+        user = self.request.user
+        extra_kwargs = {'vendor_name': vendor_name, 'status': 'pending', 'created_by': user.email}
+        if user.role != 'super_admin':
+            profile = getattr(user, 'profile', None)
+            if profile and profile.site_id:
+                extra_kwargs['site_id'] = profile.site_id
+        else:
+            req_site = self.request.data.get('site_id') or self.request.data.get('site')
+            if req_site:
+                extra_kwargs['site_id'] = req_site
+
+        instance = serializer.save(**extra_kwargs)
+        try:
+            from workflows.models import WorkflowRule
+            from workflows.engine import initialize_workflow
+            if WorkflowRule.objects.filter(module='inspections').exists():
+                initialize_workflow('inspections', instance.id, self.request.user)
+        except Exception as wf_err:
+            import logging
+            logging.getLogger(__name__).warning(f"Optional inspection workflow init skipped: {wf_err}")
 
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -187,6 +241,7 @@ class ProductInspectionViewSet(viewsets.ModelViewSet):
                     received_by=instance.inspector_name,
                     items=accepted_items,
                     status='pending', # GRN is created but maybe needs further approval or just accepted
+                    site=instance.site,
                     invoice_number=instance.invoice_number,
                     invoice_date=instance.invoice_date,
                     remarks=instance.remarks,
@@ -194,7 +249,7 @@ class ProductInspectionViewSet(viewsets.ModelViewSet):
                 )
         return super().update(request, *args, **kwargs)
 
-class GRNViewSet(viewsets.ModelViewSet):
+class GRNViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = GRN.objects.all().order_by('-created_at')
     serializer_class = GRNSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
@@ -225,12 +280,21 @@ class GRNViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         po_id = self.request.data.get('po_id')
         vendor_name = ""
+        site_id = None
         if po_id:
             from procurement.models import PurchaseOrder
             po = PurchaseOrder.objects.filter(id=po_id).first()
             if po:
                 vendor_name = po.vendor_name
-        serializer.save(vendor_name=vendor_name, status='pending_qc')
+                site_id = po.site_id
+        if not site_id and self.request.user.role != 'super_admin':
+            profile = getattr(self.request.user, 'profile', None)
+            if profile and profile.site_id:
+                site_id = profile.site_id
+        save_kwargs = {'vendor_name': vendor_name, 'status': 'pending_qc', 'created_by': self.request.user.email}
+        if site_id:
+            save_kwargs['site_id'] = site_id
+        grn = serializer.save(**save_kwargs)
 
     def retrieve(self, request, *args, **kwargs):
         from procurement.models import PurchaseOrder
@@ -630,7 +694,7 @@ class GRNViewSet(viewsets.ModelViewSet):
                     status="returned"
                 )
 
-            # Auto-generate Invoice and Approval Request for Finance Executive
+            # Auto-generate Invoice and Approval Request dynamically via Workflow Rules / RBAC
             from procurement.models import Invoice, PurchaseOrder
             from approvals.models import ApprovalRequest
             from django.contrib.auth import get_user_model
@@ -638,10 +702,6 @@ class GRNViewSet(viewsets.ModelViewSet):
 
             po = PurchaseOrder.objects.filter(id=grn.po_id).first()
             actual_vendor_id = po.vendor if po else grn.vendor_name
-
-            User = get_user_model()
-            finance_execs = User.objects.filter(role='finance_executive')
-            assigned_user = finance_execs.first() if finance_execs.exists() else request.user
 
             invoice = Invoice.objects.create(
                 id=f"INV-{int(time.time())}",
@@ -660,28 +720,48 @@ class GRNViewSet(viewsets.ModelViewSet):
                 attachments=grn.attachments or []
             )
 
+            assigned_user = None
+            try:
+                from workflows.models import WorkflowRule, WorkflowInstance, WorkflowStep
+                from workflows.engine import initialize_workflow, user_has_module_approve_permission
+                if WorkflowRule.objects.filter(module='invoices').exists():
+                    initialize_workflow('invoices', invoice.id, request.user)
+                    wf_inst = WorkflowInstance.objects.filter(module='invoices', entity_id=str(invoice.id)).first()
+                    if wf_inst:
+                        first_step = WorkflowStep.objects.filter(instance=wf_inst, status='pending').order_by('step_sequence').first()
+                        if first_step and first_step.assigned_user:
+                            assigned_user = first_step.assigned_user
+                if not assigned_user:
+                    User = get_user_model()
+                    for candidate in User.objects.filter(is_active=True).select_related('profile__role'):
+                        if user_has_module_approve_permission(candidate, 'invoices'):
+                            assigned_user = candidate
+                            break
+            except Exception:
+                pass
+
             ApprovalRequest.objects.create(
                 entity_type='invoice',
                 entity_id=invoice.id,
                 requested_by=request.user,
-                assigned_to=assigned_user,
+                assigned_to=assigned_user or request.user,
                 status='pending',
                 remarks=f"Auto-generated for GRN {grn.id}"
             )
 
             return Response({'status': f'GRN {action_type}ed, Invoice generated and routed to Finance'})
 
-class StockTransferViewSet(viewsets.ModelViewSet):
+class StockTransferViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = StockTransfer.objects.all()
     serializer_class = StockTransferSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
 
-class MaterialIssueViewSet(viewsets.ModelViewSet):
+class MaterialIssueViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = MaterialIssue.objects.all()
     serializer_class = MaterialIssueSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
 
-class ScrapDisposalViewSet(viewsets.ModelViewSet):
+class ScrapDisposalViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = ScrapDisposal.objects.all()
     serializer_class = ScrapDisposalSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
@@ -692,7 +772,7 @@ class StockLedgerView(APIView):
 
     def get(self, request):
         try:
-            items = Item.objects.all().order_by('id')
+            items = Item.objects.all().order_by('name')
             mapped = [{
                 'id': i.id,
                 'name': i.name,
@@ -846,13 +926,11 @@ from vendors.models import AuditLog
 import uuid
 
 class AddStockView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, RBACPermission]
 
     @transaction.atomic
     def post(self, request):
         user = request.user
-        if getattr(user, 'role', '') not in ['store_keeper', 'super_admin']:
-            return Response({'error': 'Permission denied. Only store_keeper or super_admin can manually add stock.'}, status=status.HTTP_403_FORBIDDEN)
         
         item_id = request.data.get('item_id')
         quantity = request.data.get('quantity')
@@ -948,7 +1026,7 @@ from django.utils import timezone
 from vendors.models import AuditLog
 
 class QCGRNListView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, RBACPermission]
 
     def get(self, request):
         grns = GRN.objects.all().order_by('-created_at')
@@ -971,7 +1049,7 @@ class QCGRNListView(APIView):
 
 
 class QCGRNDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, RBACPermission]
 
     def get(self, request, grn_id):
         try:
@@ -1064,7 +1142,7 @@ class QCGRNDetailView(APIView):
 
 
 class QCGRNInspectView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, RBACPermission]
 
     @transaction.atomic
     def post(self, request, grn_id):
@@ -1155,7 +1233,9 @@ class QCGRNInspectView(APIView):
 
         grn.items = updated_items
         grn.status = 'qc_completed'
-        grn.inspected_by = request.user.name or request.user.email or 'Store Keeper'
+        inspector_role = getattr(request.user, 'role', '')
+        inspector_title = inspector_role.replace('_', ' ').title() if inspector_role else 'Authorized Inspector'
+        grn.inspected_by = request.user.name or request.user.email or inspector_title
         grn.inspected_at = timezone.now()
         grn.save()
 

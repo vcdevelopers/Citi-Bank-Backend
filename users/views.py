@@ -152,10 +152,13 @@ class UserProfileViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset()
         user = self.request.user
-        if user.role in ('client_admin', 'admin'):
+        if not user or not user.is_authenticated:
+            return qs.none()
+        if user.role != 'super_admin':
             profile = getattr(user, 'profile', None)
-            if profile and profile.organization_id:
-                qs = qs.filter(organization_id=profile.organization_id)
+            if not profile or not profile.site_id:
+                return qs.none()
+            qs = qs.filter(site_id=profile.site_id)
         return qs
 
     def create(self, request, *args, **kwargs):
@@ -181,6 +184,8 @@ class UserViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset()
         user = self.request.user
+        if not user or not user.is_authenticated:
+            return qs.none()
         if user.role == 'super_admin':
             org_id = self.request.query_params.get('organization_id')
             site_id = self.request.query_params.get('site_id')
@@ -188,29 +193,39 @@ class UserViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(profile__organization_id=org_id)
             if site_id:
                 qs = qs.filter(profile__site_id=site_id)
-        elif user.role in ('client_admin', 'admin'):
+        else:
             profile = getattr(user, 'profile', None)
-            if profile:
-                if profile.organization_id:
-                    qs = qs.filter(profile__organization_id=profile.organization_id)
-                if user.role == 'admin' and profile.site_id:
-                    qs = qs.filter(profile__site_id=profile.site_id)
+            if not profile or not profile.site_id:
+                return qs.none()
+            qs = qs.filter(profile__site_id=profile.site_id)
         return qs
 
     def create(self, request, *args, **kwargs):
         data = request.data
-        email = data.get('email')
+        raw_email = data.get('email', '')
+        email = raw_email.strip().lower() if raw_email else ''
         password = data.get('password')
-        name = data.get('name')
+        name = data.get('name', '').strip()
         role = data.get('role', 'employee')
         department_name = data.get('department')
         tower = data.get('tower')
 
         if not email or not name:
-            return Response({'error': 'Missing required fields: email, name'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({
+                'email': ['Email address is required.'] if not email else [],
+                'name': ['Full name is required.'] if not name else []
+            }, status=status.HTTP_400_BAD_REQUEST)
 
-        if User.objects.filter(email=email).exists():
-            return Response({'error': 'Email already in use'}, status=status.HTTP_409_CONFLICT)
+        import re
+        if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+            return Response({
+                'email': ['Please enter a valid email address.']
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        if User.objects.filter(email__iexact=email).exists():
+            return Response({
+                'email': ['A user with this email address already exists.']
+            }, status=status.HTTP_409_CONFLICT)
 
         if not password:
             password = "Demo@123"
@@ -234,14 +249,11 @@ class UserViewSet(viewsets.ModelViewSet):
         
         if request.user and request.user.is_authenticated:
             requester_profile = getattr(request.user, 'profile', None)
-            if request.user.role == 'admin':
-                # Normal admin: ALWAYS force their own org and site — no overrides allowed
-                org_id = requester_profile.organization_id if requester_profile else org_id
-                site_id = requester_profile.site_id if requester_profile else site_id
-            elif request.user.role != 'super_admin':
-                # Other non-super-admin roles: inherit org if not specified
+            if request.user.role != 'super_admin':
+                # ALWAYS force their own org and site — no overrides or cross-site creation allowed
                 if requester_profile:
-                    org_id = org_id or requester_profile.organization_id
+                    org_id = requester_profile.organization_id
+                    site_id = requester_profile.site_id
         
         if org_id:
             profile.organization_id = org_id
@@ -282,7 +294,15 @@ class UserViewSet(viewsets.ModelViewSet):
         data = request.data
 
         if 'email' in data:
-            instance.email = data['email']
+            new_email = str(data['email']).strip().lower()
+            if not new_email:
+                return Response({'email': ['Email address cannot be empty.']}, status=status.HTTP_400_BAD_REQUEST)
+            import re
+            if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', new_email):
+                return Response({'email': ['Please enter a valid email address.']}, status=status.HTTP_400_BAD_REQUEST)
+            if User.objects.filter(email__iexact=new_email).exclude(id=instance.id).exists():
+                return Response({'email': ['A user with this email address already exists.']}, status=status.HTTP_409_CONFLICT)
+            instance.email = new_email
         if 'name' in data:
             instance.name = data['name']
         if 'role' in data:
@@ -358,6 +378,20 @@ class UserViewSet(viewsets.ModelViewSet):
         user = self.get_object()
         user.delete()
         return Response({"success": True, "message": "User rejected successfully"})
+
+    @action(detail=False, methods=['post'], url_path='bulk-delete')
+    def bulk_delete(self, request):
+        ids = request.data.get('ids', [])
+        if not ids:
+            return Response({'error': 'No ids provided'}, status=status.HTTP_400_BAD_REQUEST)
+        qs = self.get_queryset().filter(id__in=ids)
+        # Prevent logged-in user from deleting their own account
+        qs = qs.exclude(id=request.user.id)
+        deleted_count = 0
+        for item in qs:
+            item.delete()
+            deleted_count += 1
+        return Response({'deleted': deleted_count, 'message': f'Successfully deleted {deleted_count} users.'}, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'], url_path='change-password')
     def change_password(self, request, pk=None):

@@ -6,6 +6,7 @@ from .models import Vendor, RateContract, AuditLog
 class VendorAdmin(admin.ModelAdmin):
     list_display = (
         'name',
+        'site',
         'type',
         'category',
         'contact_person',
@@ -16,7 +17,7 @@ class VendorAdmin(admin.ModelAdmin):
         'is_universal_vendor',
         'created_at',
     )
-    list_filter = ('type', 'status', 'onboarding_status', 'is_universal_vendor')
+    list_filter = ('site', 'type', 'status', 'onboarding_status', 'is_universal_vendor')
     search_fields = ('name', 'email', 'phone', 'gst_number', 'pan')
     readonly_fields = ('created_at',)
 
@@ -25,6 +26,7 @@ class VendorAdmin(admin.ModelAdmin):
 class RateContractAdmin(admin.ModelAdmin):
     list_display = (
         'id',
+        'site',
         'vendor',
         'type',
         'contract_value',

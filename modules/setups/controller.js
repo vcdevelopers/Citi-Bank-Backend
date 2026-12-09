@@ -124,18 +124,9 @@ class SetupsController {
         return res.status(400).json({ error: 'User ID is required' });
       }
 
-      // Update basic user static role if mapped
+      // Update user role dynamically from RBAC role_name without hardcoded list
       if (role_name) {
-        const dbRoles = [
-          'site_engineer', 'store_keeper', 'procurement_executive', 'procurement_manager',
-          'finance_executive', 'finance_manager', 'facility_manager', 'project_head', 'vendor', 'cxo'
-        ];
-        // Parse friendly name into static constraint fallback if possible
-        let staticRole = 'site_engineer';
-        if (dbRoles.includes(role_name.toLowerCase().replace(' ', '_'))) {
-          staticRole = role_name.toLowerCase().replace(' ', '_');
-        }
-        await db.query('UPDATE users SET role = $1 WHERE id = $2', [staticRole, user_id]);
+        await db.query('UPDATE users SET role = $1 WHERE id = $2', [role_name, user_id]);
       }
 
       // Upsert User Profile references

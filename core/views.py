@@ -87,11 +87,67 @@ class DashboardMetricsView(APIView):
             thirty_days_ago = now - timedelta(days=30)
             sixty_days_ago = now - timedelta(days=60)
 
+            user = request.user
+            is_super_admin = getattr(user, 'role', '') == 'super_admin'
+            profile = getattr(user, 'profile', None)
+
+            # Determine site boundary
+            site_id = None
+            site = None
+            if is_super_admin:
+                req_site_id = request.query_params.get('site_id') or request.query_params.get('site')
+                if req_site_id:
+                    site_id = req_site_id
+                    site = Site.objects.filter(id=site_id).first()
+            else:
+                if profile and profile.site_id:
+                    site_id = profile.site_id
+                    site = profile.site
+                else:
+                    # Non-super admin with no site assigned -> zero metrics
+                    empty_metrics = {
+                        "totalSpend": {"value": 0, "previousValue": 0, "trend": "up"},
+                        "budgetUtilization": {"value": 0, "previousValue": 0, "trend": "up"},
+                        "openPOs": {"value": 0, "previousValue": 0, "trend": "up"},
+                        "pendingApprovals": {"value": 0, "previousValue": 0, "trend": "up"},
+                        "inventoryValue": {"value": 0, "previousValue": 0, "trend": "up"},
+                        "outstandingPayments": {"value": 0, "previousValue": 0, "trend": "up"},
+                        "vendorCompliance": {"value": 0, "previousValue": 0, "trend": "up"},
+                        "amcRenewals": {"value": 0, "previousValue": 0, "trend": "up"}
+                    }
+                    return Response({
+                        "dashboardMetrics": empty_metrics,
+                        "monthlySpendData": [],
+                        "categorySpend": [],
+                        "monthly_spend": [],
+                        "category_spend": [],
+                        "totalSpendDrilldown": [],
+                        "bannerStats": {"title": "Campus Procurement", "subtitle": "No site assigned"},
+                        "derivedStats": {"totalRevenue": 0, "activeSites": 0, "totalUsers": 0, "totalCompanies": 0},
+                        "derivedUpsale": [],
+                        "companyWiseSite": [],
+                        "moduleWiseSite": [],
+                        "derivedModuleRevenue": [],
+                        "supportInfo": {"email": "support@citibank.com", "contact": "-", "url": ""}
+                    })
+
+            # Base querysets strictly scoped by site
+            po_qs = PurchaseOrder.objects.all()
+            budget_qs = Budget.objects.all()
+            item_qs = Item.objects.all()
+            invoice_qs = Invoice.objects.all()
+
+            if site_id:
+                po_qs = po_qs.filter(site_id=site_id)
+                budget_qs = budget_qs.filter(site_id=site_id)
+                item_qs = item_qs.filter(site_id=site_id)
+                invoice_qs = invoice_qs.filter(site_id=site_id)
+
             # 1. Total Spend
-            total_spend_val = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).aggregate(value=Sum('net_value'))['value'] or 0.00
+            total_spend_val = po_qs.filter(status__in=['approved', 'active', 'completed']).aggregate(value=Sum('net_value'))['value'] or 0.00
             total_spend = float(total_spend_val)
 
-            prev_spend_val = PurchaseOrder.objects.filter(
+            prev_spend_val = po_qs.filter(
                 status__in=['approved', 'active', 'completed'],
                 created_at__gte=sixty_days_ago,
                 created_at__lt=thirty_days_ago
@@ -99,33 +155,37 @@ class DashboardMetricsView(APIView):
             prev_spend = float(prev_spend_val)
 
             # 2. Budget Utilization
-            budget_agg = Budget.objects.aggregate(actual=Sum('actual'), budget=Sum('annual_budget'))
+            budget_agg = budget_qs.aggregate(actual=Sum('actual'), budget=Sum('annual_budget'))
             actual_budget = float(budget_agg['actual'] or 0)
             annual_budget = float(budget_agg['budget'] or 0)
             budget_utilization = round((actual_budget / annual_budget) * 100) if annual_budget > 0 else 0
 
             # 3. Open POs
-            open_pos = PurchaseOrder.objects.filter(status__in=['pending', 'pending_procurement_approval', 'approved', 'active', 'budget_hold']).count()
-            prev_open_pos = PurchaseOrder.objects.filter(
+            open_pos = po_qs.filter(status__in=['pending', 'pending_procurement_approval', 'approved', 'active', 'budget_hold']).count()
+            prev_open_pos = po_qs.filter(
                 status__in=['pending', 'pending_procurement_approval', 'approved', 'active', 'budget_hold'],
                 created_at__lt=thirty_days_ago
             ).count()
 
-            # 4. Pending Approvals
+            # 4. Pending Approvals (dynamic RBAC + site scoped check)
             from workflows.models import WorkflowStep
-            pending_approvals = WorkflowStep.objects.filter(assigned_role_name=request.user.role, status='pending').count()
-            prev_pending_approvals = WorkflowStep.objects.filter(assigned_role_name=request.user.role, status='pending', instance__created_at__lt=thirty_days_ago).count()
+            from workflows.engine import can_user_action_step
+            all_pending_steps = WorkflowStep.objects.select_related('instance').filter(status='pending')
+            if site_id:
+                all_pending_steps = all_pending_steps.filter(instance__site_id=site_id)
+            user_pending = [s for s in all_pending_steps if can_user_action_step(request.user, s)]
+            pending_approvals = len(user_pending)
+            prev_pending_approvals = sum(1 for s in user_pending if s.instance.created_at < thirty_days_ago)
 
             # 5. Inventory Value
-            items = Item.objects.all()
+            items = item_qs
             inventory_value = sum(float(i.current_stock) * float(i.unit_price) for i in items)
-            # Assuming 5% arbitrary fluctuation if no snapshot table exists, or keep static. We'll use 0 if no historical data
             prev_inventory_value = inventory_value * 0.98
 
             # 6. Outstanding Payments
-            outstanding_payments_val = Invoice.objects.filter(status__in=['pending_approval', 'approved']).aggregate(value=Sum('total_amount'))['value'] or 0.00
+            outstanding_payments_val = invoice_qs.filter(status__in=['pending_approval', 'approved']).aggregate(value=Sum('total_amount'))['value'] or 0.00
             outstanding_payments = float(outstanding_payments_val)
-            prev_outstanding = Invoice.objects.filter(
+            prev_outstanding = invoice_qs.filter(
                 status__in=['pending_approval', 'approved'],
                 created_at__lt=thirty_days_ago
             ).aggregate(value=Sum('total_amount'))['value'] or 0.00
@@ -134,7 +194,6 @@ class DashboardMetricsView(APIView):
             # 7. Vendor Compliance
             avg_rating = Vendor.objects.aggregate(value=Avg('sla_rating'))['value'] or 0.00
             vendor_compliance = round(float(avg_rating) * 20)
-            
             prev_rating = Vendor.objects.filter(created_at__lt=thirty_days_ago).aggregate(value=Avg('sla_rating'))['value'] or 0.00
             prev_vendor_compliance = round(float(prev_rating) * 20) or vendor_compliance
 
@@ -144,7 +203,7 @@ class DashboardMetricsView(APIView):
 
             metrics = {
                 "totalSpend": {"value": total_spend, "previousValue": prev_spend, "trend": "up" if total_spend >= prev_spend else "down"},
-                "budgetUtilization": {"value": budget_utilization, "previousValue": 0, "trend": "up"}, # Can't do prev budget simply without snapshots
+                "budgetUtilization": {"value": budget_utilization, "previousValue": 0, "trend": "up"},
                 "openPOs": {"value": open_pos, "previousValue": prev_open_pos, "trend": "up" if open_pos >= prev_open_pos else "down"},
                 "pendingApprovals": {"value": pending_approvals, "previousValue": prev_pending_approvals, "trend": "up" if pending_approvals >= prev_pending_approvals else "down"},
                 "inventoryValue": {"value": inventory_value, "previousValue": prev_inventory_value, "trend": "up"},
@@ -153,17 +212,18 @@ class DashboardMetricsView(APIView):
                 "amcRenewals": {"value": amc_renewals, "previousValue": prev_amc, "trend": "up" if amc_renewals >= prev_amc else "down"}
             }
 
-            # 9. Monthly Spend Trend
-            pos = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).order_by('start_date')
+            # 9. Monthly Spend Trend (from scoped POs)
+            pos = po_qs.filter(status__in=['approved', 'active', 'completed']).order_by('start_date')
             monthly_map = {}
             for p in pos:
                 month_str = p.start_date.strftime('%b')
                 monthly_map[month_str] = monthly_map.get(month_str, 0) + float(p.net_value)
-            
+
             monthly_spend_data = [{"month": m, "spend": val} for m, val in monthly_map.items()]
             monthly_spend = [{"month": m, "value": val} for m, val in monthly_map.items()]
-            # 10. Category Spend
-            categories = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).values('category').annotate(value=Sum('net_value')).order_by('-value')
+
+            # 10. Category Spend (from scoped POs)
+            categories = po_qs.filter(status__in=['approved', 'active', 'completed']).values('category').annotate(value=Sum('net_value')).order_by('-value')
             colors = [
                 'hsl(173, 58%, 39%)',
                 'hsl(222, 47%, 30%)',
@@ -186,11 +246,11 @@ class DashboardMetricsView(APIView):
                     "value": float(c['value'] or 0)
                 })
 
-            # 11. Drilldown Analysis
-            pos_drill = PurchaseOrder.objects.filter(status__in=['approved', 'active', 'completed']).values('tower', 'category', 'vendor_name').annotate(spend=Sum('net_value'))
+            # 11. Drilldown Analysis (from scoped POs)
+            pos_drill = po_qs.filter(status__in=['approved', 'active', 'completed']).values('tower', 'category', 'vendor_name').annotate(spend=Sum('net_value'))
             towers_map = {}
             for r in pos_drill:
-                tower_name = r['tower'] or 'Tower A'
+                tower_name = r['tower'] or 'Main Tower'
                 cat_name = r['category']
                 vendor_name = r['vendor_name']
                 amount = float(r['spend'] or 0)
@@ -216,59 +276,61 @@ class DashboardMetricsView(APIView):
                     children.append({"id": c['id'], "label": c_name, "value": c['value'], "children": v_children})
                 total_spend_drilldown.append({"id": t['id'], "label": t_name, "value": t['value'], "children": children})
 
-            # New: Dynamic Reference Data & Banner Stats
-            try:
-                user_profile = request.user.profile
-                site = user_profile.site
-            except:
-                site = None
-            
+            # Banner Stats
+            org_obj = site.organization if site and hasattr(site, 'organization') else getattr(requester_profile, 'organization', None)
             banner_stats = {
-                "title": site.name if site else "Campus Procurement",
+                "title": site.name if site else (org_obj.name if org_obj else "Citi Operations"),
                 "subtitle": f"Managed Site • {Vendor.objects.filter(status__iexact='active').count()}+ Active Vendors",
             }
             if site:
-                active_projects = site.active_projects
-                banner_stats["subtitle"] = f"{active_projects} Projects • {site.city or 'Local'} • {Vendor.objects.filter(status__iexact='active').count()}+ Active Vendors"
+                active_projects = getattr(site, 'active_projects', 1)
+                banner_stats["subtitle"] = f"{active_projects} Project(s) • {site.city or 'Local'} • {Vendor.objects.filter(status__iexact='active').count()}+ Active Vendors"
 
-            # Dynamic Help/Support configuration based on user's site/org
+            # Dynamic Support info
             support_info = {
-                "email": site.site_manager_email if site and site.site_manager_email else "support@campusspend.com",
-                "contact": site.organization.contact_phone if site and hasattr(site, 'organization') and site.organization.contact_phone else "1800-CAMPUS-HELP",
-                "url": "https://docs.campusspend.com/help"
+                "email": site.site_manager_email if site and site.site_manager_email else "support@citibank.com",
+                "contact": site.organization.contact_phone if site and hasattr(site, 'organization') and site.organization and site.organization.contact_phone else "1800-CITI-HELP",
+                "url": "https://docs.citibank.com/help"
             }
-            orgs = Organization.objects.all()
-            sites = Site.objects.all()
-            users_count = request.user.__class__.objects.filter(is_active=True).count()
-            
-            total_rev = sum((float(o.billing_rate) for o in orgs))
-            
+
+            # Scoped Organization / Site stats:
+            if is_super_admin:
+                orgs = Organization.objects.all()
+                sites_qs = Site.objects.all()
+                users_count = request.user.__class__.objects.filter(is_active=True).count()
+                total_rev = sum((float(o.billing_rate) for o in orgs if hasattr(o, 'billing_rate') and o.billing_rate))
+            else:
+                orgs = Organization.objects.filter(id=profile.organization_id) if profile and profile.organization_id else Organization.objects.none()
+                sites_qs = Site.objects.filter(id=site_id)
+                users_count = request.user.__class__.objects.filter(profile__site_id=site_id, is_active=True).count()
+                total_rev = total_spend
+
             derived_stats = {
                 "totalRevenue": total_rev,
-                "activeSites": sites.count(),
+                "activeSites": sites_qs.count(),
                 "totalUsers": users_count,
                 "totalCompanies": orgs.count(),
             }
-            
+
             derived_upsale = []
             for org in orgs.order_by('-created_at')[:6]:
-                org_sites = sites.filter(organization=org).count()
+                org_sites = sites_qs.filter(organization=org).count()
                 derived_upsale.append({
                     "title": org.company_name or org.name,
                     "sites": org_sites or 1,
-                    "amount": float(org.billing_rate) if org.billing_rate else 0.0,
+                    "amount": float(org.billing_rate) if hasattr(org, 'billing_rate') and org.billing_rate else 0.0,
                 })
-                
+
             company_wise_site = []
             for org in orgs[:7]:
-                org_sites = sites.filter(organization=org).count()
+                org_sites = sites_qs.filter(organization=org).count()
                 company_wise_site.append({
                     "label": org.company_name or org.name,
                     "value": org_sites if org_sites > 0 else 1
                 })
-                
+
             module_map = {}
-            for s in sites:
+            for s in sites_qs:
                 conf = s.module_configuration
                 if isinstance(conf, dict):
                     for k, v in conf.items():
@@ -276,14 +338,11 @@ class DashboardMetricsView(APIView):
                             module_map[k] = module_map.get(k, 0) + 1
 
             module_wise_site = [{"label": k.split(':')[-1].title(), "value": v} for k, v in module_map.items()]
-            
+
             derived_module_revenue = []
             for k, v in module_map.items():
                 label = k.split(':')[-1].title()
-                # Aggregate revenue from sites that have this module enabled
-                # If we don't have a per-module cost, we'll just divide the site's budget or use 0
-                val = 0
-                derived_module_revenue.append({"title": label, "sites": v, "amount": val})
+                derived_module_revenue.append({"title": label, "sites": v, "amount": 0})
 
             return Response({
                 "dashboardMetrics": metrics,
@@ -313,6 +372,11 @@ class GlobalSearchView(APIView):
 
         results = []
 
+        user = request.user
+        is_super_admin = getattr(user, 'role', '') == 'super_admin'
+        profile = getattr(user, 'profile', None)
+        site_id = profile.site_id if (profile and not is_super_admin) else None
+
         # Search Vendors
         vendors = Vendor.objects.filter(Q(name__icontains=query) | Q(id__icontains=query) | Q(type__icontains=query))[:5]
         for v in vendors:
@@ -324,9 +388,13 @@ class GlobalSearchView(APIView):
                 "url": f"/masters/vendors"
             })
 
-        # Search Purchase Orders
-        pos = PurchaseOrder.objects.filter(Q(id__icontains=query) | Q(vendor_name__icontains=query))[:5]
-        for p in pos:
+        # Search Purchase Orders (site-isolated)
+        pos = PurchaseOrder.objects.filter(Q(id__icontains=query) | Q(vendor_name__icontains=query))
+        if site_id:
+            pos = pos.filter(site_id=site_id)
+        elif not is_super_admin:
+            pos = pos.none()
+        for p in pos[:5]:
             results.append({
                 "id": p.id,
                 "type": "Purchase Order",
@@ -335,9 +403,13 @@ class GlobalSearchView(APIView):
                 "url": f"/orders/{p.id}"
             })
 
-        # Search Invoices
-        invoices = Invoice.objects.filter(Q(invoice_number__icontains=query) | Q(vendor_name__icontains=query))[:5]
-        for inv in invoices:
+        # Search Invoices (site-isolated)
+        invoices = Invoice.objects.filter(Q(invoice_number__icontains=query) | Q(vendor_name__icontains=query))
+        if site_id:
+            invoices = invoices.filter(site_id=site_id)
+        elif not is_super_admin:
+            invoices = invoices.none()
+        for inv in invoices[:5]:
             results.append({
                 "id": inv.id,
                 "type": "Invoice",
@@ -346,9 +418,13 @@ class GlobalSearchView(APIView):
                 "url": f"/billing/invoices/{inv.id}"
             })
 
-        # Search Indents
-        indents = Indent.objects.filter(Q(id__icontains=query) | Q(category__icontains=query))[:5]
-        for ind in indents:
+        # Search Indents (site-isolated)
+        indents = Indent.objects.filter(Q(id__icontains=query) | Q(category__icontains=query))
+        if site_id:
+            indents = indents.filter(site_id=site_id)
+        elif not is_super_admin:
+            indents = indents.none()
+        for ind in indents[:5]:
             results.append({
                 "id": ind.id,
                 "type": "Indent",

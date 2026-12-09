@@ -1,5 +1,23 @@
 const db = require('../../db');
 
+function formatApiError(res, statusCode, code, message, details = [], req = null) {
+  return res.status(statusCode).json({
+    success: false,
+    error: {
+      code,
+      message,
+      details
+    },
+    debug: {
+      request_id: `req_${Math.random().toString(36).substring(2, 10)}`,
+      timestamp: new Date().toISOString(),
+      path: req ? (req.originalUrl || req.url) : '',
+      method: req ? req.method : '',
+      trace_id: `trace_${Math.random().toString(36).substring(2, 14)}`
+    }
+  });
+}
+
 class WorkflowController {
   async getPendingApprovals(req, res, next) {
     try {
@@ -28,7 +46,10 @@ class WorkflowController {
       const userId = req.user.id;
 
       if (!step_id || !action) {
-        return res.status(400).json({ error: 'step_id and action are required' });
+        return formatApiError(res, 400, 'VALIDATION_ERROR', 'step_id and action are required', [
+          { field: 'step_id', code: 'REQUIRED', message: 'Step ID is required.' },
+          { field: 'action', code: 'REQUIRED', message: 'Action is required.' }
+        ], req);
       }
 
       await client.query('BEGIN');
@@ -40,7 +61,7 @@ class WorkflowController {
       );
       if (stepRes.rows.length === 0) {
         await client.query('ROLLBACK');
-        return res.status(404).json({ error: 'Pending workflow step not found' });
+        return formatApiError(res, 404, 'NOT_FOUND', 'Pending workflow step not found', [], req);
       }
       const currentStep = stepRes.rows[0];
       const instanceId = currentStep.instance_id;
@@ -137,20 +158,18 @@ class WorkflowController {
          WHERE s.status = 'pending' AND s.due_at < NOW()`
       );
 
-      const escalationMap = {
-        'site_engineer': 'facility_manager',
-        'store_keeper': 'procurement_executive',
-        'procurement_executive': 'procurement_manager',
-        'procurement_manager': 'cxo',
-        'finance_executive': 'finance_manager',
-        'finance_manager': 'cxo'
-      };
-
       let escalatedCount = 0;
       for (const step of result.rows) {
-        const nextRole = escalationMap[step.assigned_role_name];
-        if (nextRole) {
-          // Escalate to senior role
+        // Dynamically resolve escalation role from workflow rules configured in the database
+        const ruleRes = await db.query(
+          `SELECT escalate_to_role, required_role_name FROM workflow_rules 
+           WHERE module = $1 AND (required_role_name = $2 OR step_order > 1) 
+           ORDER BY step_order ASC LIMIT 1`,
+          [step.module, step.assigned_role_name]
+        );
+        const nextRole = ruleRes.rows[0]?.escalate_to_role || ruleRes.rows[0]?.required_role_name;
+        if (nextRole && nextRole !== step.assigned_role_name) {
+          // Escalate to next dynamically resolved role
           await db.query(
             `UPDATE workflow_steps 
              SET escalated_to_role = $1, status = 'pending', comments = COALESCE(comments, '') || ' [Auto-Escalated due to SLA Breach]'

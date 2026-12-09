@@ -15,8 +15,9 @@ from .serializers import (
 
 # Maps module_configuration keys (from site creation) to RBAC permission keys
 MODULE_CONFIG_TO_PERMISSION_KEYS = {
-    'procurement:dashboard': 'core:dashboard',
+    'reports:dashboard': 'core:dashboard',
     'core:dashboard': 'core:dashboard',
+    'procurement:dashboard': 'core:dashboard',
     'dashboard': 'core:dashboard',
     'core:organizations': 'core:organizations',
     'organizations': 'core:organizations',
@@ -26,36 +27,76 @@ MODULE_CONFIG_TO_PERMISSION_KEYS = {
     'departments': 'core:departments',
     'core:users': 'core:users',
     'users': 'core:users',
+    'core:settings': 'core:settings',
+    'settings': 'core:settings',
+    'core:workflows': 'core:workflows',
+    'workflows': 'core:workflows',
+    'core:documentation': 'core:documentation',
+    'documentation': 'core:documentation',
     'procurement:vendors': 'procurement:vendors',
     'vendors': 'procurement:vendors',
     'procurement:indents': 'procurement:indents',
     'indents': 'procurement:indents',
     'procurement:rfqs': 'procurement:rfqs',
     'rfqs': 'procurement:rfqs',
+    'procurement:rfqs_comparison': 'procurement:rfqs_comparison',
+    'rfqs_comparison': 'procurement:rfqs_comparison',
+    'procurement:rfqs_vendor': 'procurement:rfqs_vendor',
+    'rfqs_vendor': 'procurement:rfqs_vendor',
+    'procurement:rfqs_quote': 'procurement:rfqs_quote',
+    'rfqs_quote': 'procurement:rfqs_quote',
     'procurement:orders': 'procurement:orders',
     'orders': 'procurement:orders',
     'procurement:contracts': 'procurement:contracts',
     'contracts': 'procurement:contracts',
+    'procurement:items': 'procurement:items',
+    'items': 'procurement:items',
+    'procurement:inventory_master': 'procurement:inventory_master',
+    'inventory_master': 'procurement:inventory_master',
     'procurement:inventory': 'procurement:inventory',
     'inventory': 'procurement:inventory',
+    'procurement:inspections': 'procurement:inspections',
+    'inspections': 'procurement:inspections',
     'procurement:grn': 'procurement:grn',
     'grn': 'procurement:grn',
+    'procurement:inventory_issue': 'procurement:inventory_issue',
+    'inventory_issue': 'procurement:inventory_issue',
+    'procurement:inventory_transfer': 'procurement:inventory_transfer',
+    'inventory_transfer': 'procurement:inventory_transfer',
+    'procurement:inventory_disposal': 'procurement:inventory_disposal',
+    'inventory_disposal': 'procurement:inventory_disposal',
+    'procurement:inventory_rtv': 'procurement:inventory_rtv',
+    'inventory_rtv': 'procurement:inventory_rtv',
+    'procurement:qc_checklists': 'procurement:qc_checklists',
+    'qc_checklists': 'procurement:qc_checklists',
+    'procurement:qc': 'procurement:qc_checklists',
+    'qc': 'procurement:qc_checklists',
+    'procurement:billing': 'procurement:billing',
+    'billing': 'procurement:billing',
+    'procurement:billing_approvals': 'procurement:billing_approvals',
+    'billing_approvals': 'procurement:billing_approvals',
+    'procurement:payment_proposals': 'procurement:payment_proposals',
+    'payment_proposals': 'procurement:payment_proposals',
+    'procurement:payments': 'procurement:payments',
+    'payments': 'procurement:payments',
     'procurement:budgets': 'procurement:budgets',
     'budgets': 'procurement:budgets',
     'procurement:expenses': 'procurement:expenses',
     'expenses': 'procurement:expenses',
-    'procurement:billing': 'procurement:billing',
-    'billing': 'procurement:billing',
-    'procurement:payments': 'procurement:payments',
-    'payments': 'procurement:payments',
-    'procurement:reports': 'procurement:reports',
-    'reports': 'procurement:reports',
+    'procurement:reports': 'reports:reports',
+    'reports:reports': 'reports:reports',
+    'reports': 'reports:reports',
+    'reports:inventory_reports': 'reports:inventory_reports',
+    'inventory_reports': 'reports:inventory_reports',
+    'reports:invoice_reports': 'reports:invoice_reports',
+    'invoice_reports': 'reports:invoice_reports',
+    'reports:audit_reports': 'reports:audit_reports',
+    'audit_reports': 'reports:audit_reports',
+    'reports:ai': 'reports:ai',
+    'procurement:ai': 'reports:ai',
+    'ai': 'reports:ai',
     'procurement:approvals': 'procurement:approvals',
     'approvals': 'procurement:approvals',
-    'procurement:workflows': 'procurement:workflows',
-    'workflows': 'procurement:workflows',
-    'procurement:ai': 'procurement:ai',
-    'ai': 'procurement:ai',
     'core:branding': 'core:branding',
     'branding': 'core:branding',
 }
@@ -124,6 +165,16 @@ class OrganizationViewSet(viewsets.ModelViewSet):
     serializer_class = OrganizationSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
 
+    def get_queryset(self):
+        user = self.request.user
+        qs = Organization.objects.all()
+        if user.role in ('super_admin', 'client_admin'):
+            return qs
+        profile = getattr(user, 'profile', None)
+        if profile and profile.organization_id:
+            return qs.filter(id=profile.organization_id)
+        return qs
+
 
 class SiteViewSet(viewsets.ModelViewSet):
     queryset = Site.objects.all()
@@ -143,6 +194,51 @@ class SiteViewSet(viewsets.ModelViewSet):
                 return qs.filter(organization_id=profile.organization_id)
         return qs.none()
 
+    def perform_create(self, serializer):
+        user = self.request.user
+        if user.role not in ('super_admin', 'client_admin'):
+            profile = getattr(user, 'profile', None)
+            if profile and profile.organization_id:
+                site = serializer.save(organization_id=profile.organization_id)
+            else:
+                site = serializer.save()
+        else:
+            site = serializer.save()
+        self.sync_site_role_permissions(site)
+
+    def perform_update(self, serializer):
+        site = serializer.save()
+        self.sync_site_role_permissions(site)
+
+    def sync_site_role_permissions(self, site):
+        if not site or not site.module_configuration or not isinstance(site.module_configuration, dict):
+            return
+        from access_control.models import Role, RoleModulePermission
+        site_roles = Role.objects.filter(site=site)
+        if not site_roles.exists():
+            return
+
+        for cfg_key, is_enabled in site.module_configuration.items():
+            alt_keys = [cfg_key]
+            if ':' in cfg_key:
+                alt_keys.append(cfg_key.split(':', 1)[1])
+            else:
+                alt_keys.append(f'procurement:{cfg_key}')
+                alt_keys.append(f'core:{cfg_key}')
+                alt_keys.append(f'reports:{cfg_key}')
+
+            if is_enabled is False:
+                RoleModulePermission.objects.filter(
+                    role__in=site_roles,
+                    module_key__in=alt_keys
+                ).update(
+                    can_view=False,
+                    can_create=False,
+                    can_edit=False,
+                    can_delete=False,
+                    can_approve=False
+                )
+
 
 class DepartmentViewSet(viewsets.ModelViewSet):
     queryset = Department.objects.all()
@@ -161,14 +257,11 @@ class DepartmentViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(site_id=site_id)
             elif org_id:
                 qs = qs.filter(site__organization_id=org_id)
-        elif user.role in ('admin', 'client_admin'):
-            # Scoped to their own site
+        elif user.role != 'super_admin':
             profile = getattr(user, 'profile', None)
-            if profile and profile.site_id:
-                qs = qs.filter(site_id=profile.site_id)
-            elif profile and profile.organization_id:
-                # client_admin: show all departments for their org
-                qs = qs.filter(site__organization_id=profile.organization_id)
+            if not profile or not profile.site_id:
+                return qs.none()
+            qs = qs.filter(site_id=profile.site_id)
         return qs
 
     def create(self, request, *args, **kwargs):
@@ -226,19 +319,15 @@ class SiteModuleAccessViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, RBACPermission]
 
 
-# Human-readable role labels for email
-ROLE_LABELS = {
-    'super_admin': 'Super Admin',
-    'cxo': 'CXO / Management',
-    'procurement_manager': 'Procurement Manager',
-    'procurement_executive': 'Procurement Executive',
-    'finance_manager': 'Finance Manager',
-    'finance_executive': 'Finance Executive',
-    'facility_manager': 'Facility Manager',
-    'site_engineer': 'Site Engineer',
-    'store_keeper': 'Store Keeper',
-    'project_head': 'Project Head',
-}
+# Dynamically resolve human-readable role labels
+def get_role_display_label(role_name):
+    if not role_name:
+        return ""
+    from access_control.models import Role
+    db_role = Role.objects.filter(role_name__iexact=role_name).first()
+    if db_role and db_role.description:
+        return db_role.description
+    return str(role_name).replace('_', ' ').title()
 
 
 class SiteAdminProvisionView(APIView):
@@ -276,16 +365,16 @@ class SiteAdminProvisionView(APIView):
 
         # Validate required fields
         if not site_id:
-            return Response({'error': 'site_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'site_id': ['Site ID is required.']}, status=status.HTTP_400_BAD_REQUEST)
         if not admin_email:
-            return Response({'error': 'admin_email is required'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'admin_email': ['Admin email address is required.']}, status=status.HTTP_400_BAD_REQUEST)
         if not admin_name:
-            return Response({'error': 'admin_name is required'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'admin_name': ['Admin name is required.']}, status=status.HTTP_400_BAD_REQUEST)
 
         # Validate email format
         import re
-        if not re.match(r'^[^@]+@[^@]+\.[^@]+$', admin_email):
-            return Response({'error': 'Invalid email format'}, status=status.HTTP_400_BAD_REQUEST)
+        if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', admin_email):
+            return Response({'admin_email': ['Please enter a valid email address.']}, status=status.HTTP_400_BAD_REQUEST)
 
         # Fetch site
         try:
@@ -299,32 +388,39 @@ class SiteAdminProvisionView(APIView):
         from users.models import User, UserProfile
         from access_control.models import Role
 
-        # Generate a temp password
-        import secrets
-        import string
-        alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
-        temp_password = ''.join(secrets.choice(alphabet) for i in range(12))
-
-        # Get or create the role
+        # Get or create the role for this site
         role_obj, _ = Role.objects.get_or_create(
             role_name=admin_role,
-            defaults={'description': ROLE_LABELS.get(admin_role, admin_role.replace('_', ' ').title()), 'status': 'Active'}
+            site=site,
+            defaults={
+                'organization': org,
+                'description': get_role_display_label(admin_role),
+                'status': 'Active'
+            }
         )
 
         # Create or update the User
         user_created = False
-        user = User.objects.filter(email=admin_email).first()
+        user = User.objects.filter(email__iexact=admin_email).first()
+        temp_password = ''
         if user:
-            # Update existing user — refresh role and password
+            ex_profile = getattr(user, 'profile', None)
+            if ex_profile and ex_profile.site_id and ex_profile.site_id != site.id:
+                other_site_name = ex_profile.site.name if ex_profile.site else f"ID {ex_profile.site_id}"
+                return Response({
+                    'admin_email': [f"A user with email '{admin_email}' already exists and is assigned to another site ({other_site_name})."]
+                }, status=status.HTTP_409_CONFLICT)
+            # Update existing user — refresh name and role WITHOUT overwriting password
             user.name = admin_name
             user.role = admin_role
             user.is_active = True
-            print("PASSWORD USED:", temp_password)
-            user.set_password(temp_password)
-            user.force_password_change = False
             user.save()
         else:
-            # Create new user
+            # Generate a temp password only for brand new user accounts
+            import secrets
+            import string
+            alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
+            temp_password = ''.join(secrets.choice(alphabet) for i in range(12))
             print("PASSWORD USED:", temp_password)
             user = User.objects.create_user(
                 email=admin_email,
@@ -336,13 +432,22 @@ class SiteAdminProvisionView(APIView):
             user.save()
             user_created = True
 
-        # Create or update UserProfile â€” link to site, org, role
+        # Create or update UserProfile — link to site, org, role
         profile, _ = UserProfile.objects.get_or_create(user=user)
         profile.organization = org
         profile.site = site
         profile.role = role_obj
         profile.role_name = admin_role
         profile.is_active = True
+        dept_id = request.data.get('department_id') or request.data.get('department')
+        if dept_id:
+            profile.department_id = dept_id
+        else:
+            profile.department = None
+            profile.department_id = None
+            if user.department:
+                user.department = None
+                user.save(update_fields=['department'])
         profile.save()
 
         # Build RBAC permissions from module_configuration
@@ -366,35 +471,52 @@ class SiteAdminProvisionView(APIView):
                 defaults={'permissions': permissions}
             )
 
-        # Global mapping â€” this is what get_permissions() reads by default
+        # Global mapping — this is what get_permissions() reads by default
         RoleAccessMapping.objects.update_or_create(
             role=role_obj,
             department=None,
             defaults={'permissions': permissions}
         )
 
+        # Also sync to RoleModulePermission so that granular RBAC reflects the provisioned modules
+        from access_control.models import RoleModulePermission
+        for mod_k, is_en in effective_module_config.items():
+            norm_k = MODULE_CONFIG_TO_PERMISSION_KEYS.get(mod_k, mod_k)
+            RoleModulePermission.objects.update_or_create(
+                role=role_obj,
+                module_key=norm_k,
+                defaults={
+                    'can_view': bool(is_en),
+                    'can_create': bool(is_en),
+                    'can_edit': bool(is_en),
+                    'can_delete': bool(is_en),
+                    'can_approve': bool(is_en),
+                }
+            )
+
         # Update site's module_configuration to include dashboard
         site.module_configuration = effective_module_config
         site.save(update_fields=['module_configuration'])
 
         # Human-readable role label for email
-        role_label = ROLE_LABELS.get(admin_role, admin_role.replace('_', ' ').title())
+        role_label = get_role_display_label(admin_role)
 
-        # Attempt to send welcome email
+        # Attempt to send welcome email for newly created user
         email_sent = False
-        try:
-            from utils.email_helper import send_onboarding_email
-            send_onboarding_email(
-                email=admin_email,
-                name=admin_name,
-                password=temp_password,
-                role=role_label,
-                org_name=org.name,
-                site_name=site.name
-            )
-            email_sent = True
-        except Exception as e:
-            print("[EMAIL ERROR]: Failed to send Welcome Email to Organization Admin:", e)
+        if user_created and temp_password:
+            try:
+                from utils.email_helper import send_onboarding_email
+                send_onboarding_email(
+                    email=admin_email,
+                    name=admin_name,
+                    password=temp_password,
+                    role=role_label,
+                    org_name=org.name,
+                    site_name=site.name
+                )
+                email_sent = True
+            except Exception as e:
+                print("[EMAIL ERROR]: Failed to send Welcome Email to Organization Admin:", e)
 
         # Detect if we're using the console backend (dev mode)
         from django.conf import settings as django_settings

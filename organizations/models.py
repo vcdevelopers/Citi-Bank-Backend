@@ -44,6 +44,9 @@ class Organization(models.Model):
     class Meta:
         db_table = 'organizations'
 
+    def __str__(self):
+        return self.name or f"Organization #{self.id}"
+
 class Site(models.Model):
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, db_column='organization_id')
     name = models.CharField(max_length=255)
@@ -71,6 +74,9 @@ class Site(models.Model):
     class Meta:
         db_table = 'sites'
 
+    def __str__(self):
+        return self.name or f"Site #{self.id}"
+
 class Department(models.Model):
     site = models.ForeignKey(Site, on_delete=models.SET_NULL, null=True, blank=True, db_column='site_id')
     name = models.CharField(max_length=255, unique=True)
@@ -88,6 +94,9 @@ class Department(models.Model):
 
     class Meta:
         db_table = 'departments'
+
+    def __str__(self):
+        return self.name or f"Department #{self.id}"
 
 class SiteModuleAccess(models.Model):
     site = models.ForeignKey(Site, on_delete=models.CASCADE, related_name='module_access')

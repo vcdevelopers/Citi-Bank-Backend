@@ -117,6 +117,23 @@ class User(AbstractBaseUser, PermissionsMixin):
     def __str__(self):
         return self.email
 
+    def has_perm(self, perm, obj=None):
+        if self.is_active and (self.is_superuser or self.is_staff or self.role in ('super_admin', 'admin', 'client_admin')):
+            return True
+        return super().has_perm(perm, obj)
+
+    def has_module_perms(self, app_label):
+        if self.is_active and (self.is_superuser or self.is_staff or self.role in ('super_admin', 'admin', 'client_admin')):
+            return True
+        return super().has_module_perms(app_label)
+
+    def save(self, *args, **kwargs):
+        if self.role in ('super_admin', 'admin', 'client_admin'):
+            self.is_staff = True
+            if self.role in ('super_admin', 'admin'):
+                self.is_superuser = True
+        super().save(*args, **kwargs)
+
     class Meta:
         db_table = 'users'
 

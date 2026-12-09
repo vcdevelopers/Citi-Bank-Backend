@@ -35,41 +35,40 @@ from .serializers import (
 from utils.exporter import export_data
 from utils.importer import parse_uploaded_file
 from utils.db_logger import log_export, log_import_start, log_import_failed_row, log_import_end
+from utils.site_isolation import SiteIsolationMixin
 from vendors.models import Vendor
 
-class IndentViewSet(viewsets.ModelViewSet):
+class IndentViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
+    queryset = Indent.objects.all().order_by('-created_at')
     serializer_class = IndentSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
 
     def get_queryset(self):
         user = self.request.user
-        queryset = Indent.objects.all().order_by('-created_at')
-        
-        # Site roles see only their created indents
-        if user.role in ('site_manager', 'site_keeper', 'site_engineer'):
-            return queryset.filter(created_by=user.email)
-            
+        queryset = super().get_queryset().order_by('-created_at')
+
+        # Enforce Self-level access scope dynamically from RBAC Role configuration
+        if user.role != 'super_admin':
+            try:
+                from access_control.models import Role
+                role_obj = Role.objects.filter(role_name=user.role).first()
+                if role_obj and role_obj.access_level == 'Self':
+                    return queryset.filter(created_by=user.email)
+            except Exception:
+                pass
+
         approvals_only = self.request.query_params.get('approvals_only') == 'true'
-        
-        # Store keeper only sees pending store keeper indents in the approvals context
-        if user.role == 'store_keeper':
-            if approvals_only:
-                return queryset.filter(status='pending_store_keeper')
-            return queryset
-            
-        # For approvals view, limit to pending approval status
         if approvals_only:
-            if user.role == 'procurement_manager':
-                return queryset.filter(status='pending_procurement_manager')
-            elif user.role == 'facility_manager':
-                return queryset.filter(status='pending_facility_manager')
-            elif user.role == 'project_head':
-                return queryset.filter(status='pending_project_head')
-            elif user.role in ('cxo', 'cxo_citi', 'cxo_emb'):
-                return queryset.filter(status__in=['DUAL_CXO_REVIEW', 'WAITING_FOR_CXO_EMB', 'WAITING_FOR_CXO_CITI', 'WAITING_FOR_DUAL_CXO_APPROVAL'])
-            elif user.role == 'super_admin':
+            if user.role == 'super_admin':
                 return queryset.exclude(status__in=['draft', 'approved', 'rejected'])
-                
+            from workflows.models import WorkflowStep
+            from workflows.engine import can_user_action_step
+            pending_steps = WorkflowStep.objects.select_related('instance').filter(
+                instance__module='indents', status='pending'
+            )
+            eligible_ids = [s.instance.entity_id for s in pending_steps if can_user_action_step(user, s)]
+            return queryset.filter(id__in=eligible_ids)
+
         return queryset
 
     def perform_create(self, serializer):
@@ -96,16 +95,35 @@ class IndentViewSet(viewsets.ModelViewSet):
             raise ValidationError("A duplicate request with identical details was submitted very recently.")
 
         status_val = self.request.data.get('status', 'draft')
-        if status_val == 'submitted':
-            status_val = 'pending_store_keeper'
-        serializer.save(status=status_val, created_by=self.request.user.email)
+
+        user = self.request.user
+        extra_kwargs = {'status': status_val, 'created_by': user.email}
+        if user.role != 'super_admin':
+            profile = getattr(user, 'profile', None)
+            if profile and profile.site_id:
+                extra_kwargs['site_id'] = profile.site_id
+        else:
+            req_site = self.request.data.get('site_id') or self.request.data.get('site')
+            if req_site:
+                extra_kwargs['site_id'] = req_site
+        serializer.save(**extra_kwargs)
 
     @action(detail=True, methods=['post'], url_path='inventory-check')
     def inventory_check(self, request, pk=None):
         try:
             indent = self.get_object()
-            if request.user.role not in ('store_keeper', 'super_admin'):
-                return Response({'error': 'Only Store Keeper can perform inventory verification.'}, status=status.HTTP_403_FORBIDDEN)
+            # Allow super admin or any role with inventory/indent management permissions
+            from access_control.permissions import check_user_feature_permission
+            can_verify = (
+                request.user.role == 'super_admin' or
+                getattr(request.user, 'is_staff', False) or
+                request.user.role in ('admin', 'client_admin') or
+                check_user_feature_permission(request.user, 'procurement:inventory', 'edit') or
+                check_user_feature_permission(request.user, 'procurement:indents', 'edit') or
+                check_user_feature_permission(request.user, 'procurement:inventory', 'approve')
+            )
+            if not can_verify:
+                return Response({'error': 'You do not have permission to perform inventory verification.'}, status=status.HTTP_403_FORBIDDEN)
                 
             status_val = request.data.get('inventory_status')
             recommendation = request.data.get('inventory_recommendation', '')
@@ -115,6 +133,36 @@ class IndentViewSet(viewsets.ModelViewSet):
                 
             indent.inventory_status = status_val
             indent.inventory_recommendation = recommendation
+
+            if status_val == 'fully_available':
+                from django.utils import timezone
+                from workflows.models import WorkflowInstance, WorkflowStep
+
+                instance = WorkflowInstance.objects.filter(module='indents', entity_id=str(indent.id)).first()
+                if instance:
+                    WorkflowStep.objects.filter(
+                        instance=instance,
+                        status__in=['pending', 'queued', 'escalated']
+                    ).update(
+                        status='cancelled',
+                        comments='Cancelled automatically: items are fully available in stock.'
+                    )
+                    instance.status = 'cancelled'
+                    instance.save(update_fields=['status'])
+
+                indent.status = 'fulfilled_from_stock'
+                indent.current_approver = None
+                indent.next_role = None
+                history = list(indent.workflow_history or [])
+                history.append({
+                    'user': request.user.email,
+                    'role': getattr(request.user, 'role', ''),
+                    'action': 'Fulfilled From Stock',
+                    'comments': recommendation or 'Items are fully available in stock. Procurement approval flow cancelled.',
+                    'timestamp': timezone.now().isoformat(),
+                })
+                indent.workflow_history = history
+
             indent.save()
             
             serializer = self.get_serializer(indent)
@@ -144,7 +192,7 @@ class IndentViewSet(viewsets.ModelViewSet):
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class PurchaseOrderViewSet(viewsets.ModelViewSet):
+class PurchaseOrderViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = PurchaseOrder.objects.all().order_by('-created_at')
     serializer_class = PurchaseOrderSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
@@ -229,6 +277,15 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             'net_value': net_value,
             'retention_percent': int(retention_val)
         }
+        
+        user = self.request.user
+        profile = getattr(user, 'profile', None)
+        if profile and profile.site_id:
+            save_kwargs['site_id'] = profile.site_id
+        elif getattr(user, 'role', None) == 'super_admin':
+            req_site = self.request.data.get('site_id') or self.request.data.get('site')
+            if req_site:
+                save_kwargs['site_id'] = req_site
         
         if linked_rfq and status_val != 'draft':
             save_kwargs.update({
@@ -358,7 +415,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
 
 from django.utils import timezone
 
-class InvoiceViewSet(viewsets.ModelViewSet):
+class InvoiceViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = Invoice.objects.all().order_by('-created_at')
     serializer_class = InvoiceSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
@@ -394,8 +451,9 @@ class InvoiceViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='override_match')
     def override_match(self, request, pk=None):
-        if request.user.role not in ['finance_manager', 'super_admin', 'client_admin', 'admin']:
-            return Response({'error': 'Only Finance Manager, Tenant Admin, or Admin can override matching discrepancies.'}, status=status.HTTP_403_FORBIDDEN)
+        from workflows.engine import user_has_module_approve_permission
+        if request.user.role != 'super_admin' and not user_has_module_approve_permission(request.user, 'invoices'):
+            return Response({'error': 'Permission denied. Invoice approval permission required to override matching discrepancies.'}, status=status.HTTP_403_FORBIDDEN)
             
         try:
             invoice = self.get_object()
@@ -681,14 +739,14 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             return Response({'error': f"Invoice import error: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class RFQViewSet(viewsets.ModelViewSet):
+class RFQViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = RFQ.objects.all().order_by('-created_at')
     serializer_class = RFQSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
 
     def get_queryset(self):
         user = self.request.user
-        queryset = RFQ.objects.all().order_by('-created_at')
+        queryset = super().get_queryset().order_by('-created_at')
         
         unconverted = self.request.query_params.get('unconverted')
         if unconverted == 'true':
@@ -747,7 +805,9 @@ class RFQViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='live-bids')
     def live_bids(self, request, pk=None):
-        rfq = self.get_object()
+        rfq = RFQ.objects.filter(id=pk).first()
+        if not rfq:
+            return Response({"error": "RFQ not found."}, status=status.HTTP_404_NOT_FOUND)
         from .models import BidLog
         from django.db.models import Min, Max
         
@@ -761,9 +821,15 @@ class RFQViewSet(viewsets.ModelViewSet):
             current_best = valid_bids.first().bid_amount if valid_bids.exists() else rfq.reserve_price
         elif rfq.bidding_type == 'upward_auction':
             current_best = valid_bids.first().bid_amount if valid_bids.exists() else rfq.reserve_price
+
+        # Fallback to Quotation records if BidLog has no entries yet
+        if not valid_bids.exists():
+            quote_order = 'total_cost' if rfq.bidding_type == 'reverse_auction' else '-total_cost'
+            best_quote = Quotation.objects.filter(rfq_id=rfq.id).order_by(quote_order).first()
+            if best_quote:
+                current_best = best_quote.total_cost
             
-        # Calculate rank for the requesting user (assuming user.email corresponds to vendor email? Or Vendor ID)
-        # Actually, in RFQs the vendor sees their rank based on their Vendor ID. We need the vendor ID.
+        # Calculate rank for the requesting user
         vendor_id = request.query_params.get('vendor_id')
         if vendor_id:
             unique_vendors = []
@@ -773,13 +839,40 @@ class RFQViewSet(viewsets.ModelViewSet):
             if vendor_id in unique_vendors:
                 user_rank = unique_vendors.index(vendor_id) + 1
 
+        from django.utils import timezone as dj_tz
+        time_remaining_seconds = None
+        if rfq.auction_end_time:
+            diff = (rfq.auction_end_time - dj_tz.now()).total_seconds()
+            time_remaining_seconds = max(0, int(diff))
+
+        is_vendor_user = getattr(request.user, 'role', '') == 'vendor'
         return Response({
             'bidding_type': rfq.bidding_type,
-            'current_best': float(current_best) if current_best is not None else None,
+            'current_best': None if is_vendor_user else (float(current_best) if current_best is not None else None),
             'user_rank': user_rank,
+            'user_rank_label': f"L{user_rank}" if user_rank else None,
             'auction_end_time': rfq.auction_end_time,
+            'time_remaining_seconds': time_remaining_seconds,
             'total_bids': valid_bids.count()
         })
+
+    @action(detail=True, methods=['post'], url_path='unlock-quotes')
+    def unlock_quotes(self, request, pk=None):
+        rfq = RFQ.objects.filter(id=pk).first()
+        if not rfq:
+            return Response({"error": "RFQ not found."}, status=status.HTTP_404_NOT_FOUND)
+        from django.utils import timezone as dj_tz
+        from setups.models import TenderingConfig
+        deadline = rfq.tender_end_time
+        if deadline and dj_tz.now() < deadline:
+            return Response({"error": "Quotations cannot be unlocked before the tendering deadline."}, status=status.HTTP_400_BAD_REQUEST)
+        code = (request.data.get('code') or '').strip()
+        config = TenderingConfig.objects.filter(site_id=rfq.site_id).first() or TenderingConfig.objects.filter(site__isnull=True).first()
+        if config and config.tender_open_code and code != config.tender_open_code:
+            return Response({"error": "Invalid secure opening code."}, status=status.HTTP_403_FORBIDDEN)
+        rfq.quotes_unlocked = True
+        rfq.save(update_fields=['quotes_unlocked'])
+        return Response({"message": "Quotations unlocked successfully.", "quotes_unlocked": True})
 
     @action(detail=False, methods=['get'], url_path='export')
     def export(self, request):
@@ -834,17 +927,27 @@ class RFQViewSet(viewsets.ModelViewSet):
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+    def create(self, request, *args, **kwargs):
+        import time
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        rfq_id = data.get('id')
+        if not rfq_id or RFQ.objects.filter(id=rfq_id).exists():
+            data['id'] = f"RFQ-{int(time.time() * 1000)}"
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
     def perform_create(self, serializer):
-        if self.request.user.role not in ('procurement_executive', 'procurement_manager', 'super_admin', 'client_admin', 'admin'):
-            raise PermissionError("Only the Procurement Executive or Manager can create an RFQ.")
-            
         linked_pr = self.request.data.get('linked_pr')
+        indent = None
         if linked_pr:
             from rest_framework.exceptions import ValidationError
-            if RFQ.objects.filter(linked_pr=linked_pr).exists():
-                raise ValidationError("An RFQ has already been created for this indent.")
-                
             from procurement.models import Indent
+            if RFQ.objects.filter(linked_pr=linked_pr).exclude(status__in=['cancelled', 'rejected']).exists():
+                raise ValidationError("An active RFQ has already been created for this indent.")
+                
             try:
                 indent = Indent.objects.get(id=linked_pr)
                 if indent.status != 'approved':
@@ -854,14 +957,26 @@ class RFQViewSet(viewsets.ModelViewSet):
             except Indent.DoesNotExist:
                 raise ValidationError("Linked indent does not exist.")
                 
-        rfq_id = self.request.data.get('id')
-        if not rfq_id:
-            rfq_id = f"RFQ-{int(timezone.now().timestamp())}"
+        user = self.request.user
+        extra_kwargs = {'status': 'draft', 'created_by': user.email}
+        
+        # Site resolution
+        site_id = None
+        profile = getattr(user, 'profile', None)
+        if profile and profile.site_id:
+            site_id = profile.site_id
+        elif indent and indent.site_id:
+            site_id = indent.site_id
+        elif getattr(user, 'role', None) == 'super_admin':
+            site_id = self.request.data.get('site_id') or self.request.data.get('site')
+            
+        if site_id:
+            extra_kwargs['site_id'] = site_id
             
         if serializer.validated_data.get('bidding_type') is None:
             serializer.validated_data['bidding_type'] = 'standard'
             
-        instance = serializer.save(id=rfq_id, status='draft', created_by=self.request.user.email)
+        instance = serializer.save(**extra_kwargs)
         
         # Trigger email in background
         from utils.email_helper import send_rfq_creation_email
@@ -993,21 +1108,43 @@ class RFQViewSet(viewsets.ModelViewSet):
                 if vendor_obj:
                     vendor_id = vendor_obj.id
                 
+                base_cost = float(getattr(recommended_quote, 'base_cost', 0) or 0)
+                total_cost = float(getattr(recommended_quote, 'total_cost', 0) or 0)
+                if base_cost <= 0 and total_cost > 0:
+                    base_cost = total_cost
+                taxes_val = max(0.0, round(total_cost - base_cost, 2))
+
                 po_items = []
                 if rfq.linked_pr:
                     from procurement.models import Indent
                     indent = Indent.objects.filter(id=rfq.linked_pr).first()
-                    if indent and hasattr(indent, 'items'):
-                        for ind_item in indent.items:
+                    if indent and hasattr(indent, 'items') and indent.items:
+                        raw_items = indent.items
+                        est_total = sum(
+                            float(it.get('estimated_rate') or it.get('rate') or 0) * float(it.get('quantity') or it.get('qty') or 1)
+                            for it in raw_items
+                        )
+                        running_amount = 0.0
+                        for idx, ind_item in enumerate(raw_items):
+                            qty = float(ind_item.get('quantity') or ind_item.get('qty') or 1) or 1.0
+                            est_rate = float(ind_item.get('estimated_rate') or ind_item.get('rate') or 0)
+                            if idx == len(raw_items) - 1:
+                                item_amount = round(base_cost - running_amount, 2)
+                            elif est_total > 0:
+                                item_amount = round(base_cost * ((est_rate * qty) / est_total), 2)
+                            else:
+                                item_amount = round(base_cost / len(raw_items), 2)
+                            running_amount += item_amount
+                            item_rate = round(item_amount / qty, 2) if qty > 0 else item_amount
                             po_items.append({
                                 'itemName': ind_item.get('item_name') or ind_item.get('itemName') or 'Item',
                                 'description': ind_item.get('description', ''),
-                                'quantity': float(ind_item.get('quantity') or ind_item.get('qty') or 1),
+                                'quantity': qty,
                                 'uom': ind_item.get('uom', 'Nos'),
-                                'rate': float(ind_item.get('estimated_rate') or ind_item.get('rate') or 0),
-                                'amount': float(ind_item.get('estimated_rate') or ind_item.get('rate') or 0) * float(ind_item.get('quantity') or 1),
+                                'rate': item_rate,
+                                'amount': item_amount,
                                 'deliveredQty': 0.0,
-                                'balanceQty': float(ind_item.get('quantity') or ind_item.get('qty') or 1)
+                                'balanceQty': qty
                             })
 
                 PurchaseOrder.objects.create(
@@ -1017,9 +1154,9 @@ class RFQViewSet(viewsets.ModelViewSet):
                     vendor_name=recommended_quote.vendor_name,
                     linked_rfq=rfq.id,
                     items=po_items,
-                    total_value=recommended_quote.total_cost,
-                    taxes=recommended_quote.total_cost - recommended_quote.base_cost if hasattr(recommended_quote, 'base_cost') else 0.00,
-                    net_value=recommended_quote.total_cost,
+                    total_value=base_cost,
+                    taxes=taxes_val,
+                    net_value=total_cost,
                     retention_percent=0,
                     milestones=[],
                     start_date=date.today(),
@@ -1070,11 +1207,12 @@ class RFQViewSet(viewsets.ModelViewSet):
                 comments = request.data.get('comments', '')
                 
                 from workflows.models import WorkflowInstance, WorkflowStep
-                from workflows.engine import action_workflow_step
+                from workflows.engine import action_workflow_step, can_user_action_step
                 
                 instance = WorkflowInstance.objects.filter(module='rfqs', entity_id=rfq.id).first()
                 if instance:
-                    pending_step = WorkflowStep.objects.filter(instance=instance, assigned_role_name=request.user.role, status='pending').first()
+                    pending_steps = WorkflowStep.objects.select_related('instance').filter(instance=instance, status='pending').order_by('step_sequence')
+                    pending_step = next((s for s in pending_steps if can_user_action_step(request.user, s)), None)
                     if pending_step:
                         action_type = 'approve' if decision == 'approve_award' else ('reject' if decision == 'reject' else 'hold')
                         action_workflow_step(pending_step.id, action_type, request.user, comments=comments)
@@ -1091,11 +1229,12 @@ class RFQViewSet(viewsets.ModelViewSet):
             comments = request.data.get('comments', '')
             
             from workflows.models import WorkflowInstance, WorkflowStep
-            from workflows.engine import action_workflow_step
+            from workflows.engine import action_workflow_step, can_user_action_step
             
             instance = WorkflowInstance.objects.filter(module='rfqs', entity_id=rfq.id).first()
             if instance:
-                pending_step = WorkflowStep.objects.filter(instance=instance, assigned_role_name=request.user.role, status='pending').first()
+                pending_steps = WorkflowStep.objects.select_related('instance').filter(instance=instance, status='pending').order_by('step_sequence')
+                pending_step = next((s for s in pending_steps if can_user_action_step(request.user, s)), None)
                 if pending_step:
                     action_workflow_step(pending_step.id, 'send_back', request.user, comments=comments)
             
@@ -1434,7 +1573,7 @@ class RFQViewSet(viewsets.ModelViewSet):
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class QuotationViewSet(viewsets.ModelViewSet):
+class QuotationViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = Quotation.objects.all().order_by('-created_at')
     serializer_class = QuotationSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
@@ -1464,6 +1603,9 @@ class QuotationViewSet(viewsets.ModelViewSet):
                 rfq = RFQ.objects.get(id=rfq_id)
                 bid_amount = Decimal(str(data.get('total_cost', 0)))
                 
+                if rfq.bidding_type in ('standard', 'minimum_bid') and rfq.tender_end_time and timezone.now() > rfq.tender_end_time:
+                    return Response({"error": "The tendering submission deadline has passed. No further quotations are accepted."}, status=status.HTTP_400_BAD_REQUEST)
+
                 if rfq.auction_end_time and timezone.now() > rfq.auction_end_time:
                     return Response({"error": "The auction for this RFQ has already closed."}, status=status.HTTP_400_BAD_REQUEST)
                 
@@ -1474,17 +1616,22 @@ class QuotationViewSet(viewsets.ModelViewSet):
                         return Response({"error": f"Bid amount exceeds the reserve price of ₹{rfq.reserve_price}."}, status=status.HTTP_400_BAD_REQUEST)
                 
                 elif rfq.bidding_type == 'reverse_auction':
-                    lowest_bid = BidLog.objects.filter(rfq_id=rfq.id, status='Valid').order_by('bid_amount').first()
-                    if lowest_bid and bid_amount >= lowest_bid.bid_amount:
-                        BidLog.objects.create(rfq_id=rfq.id, vendor_id=data.get('vendor_id', ''), vendor_name=data.get('vendor_name', ''), bid_amount=bid_amount, status='Rejected', remarks='Bid not lower than current best.')
-                        return Response({"error": "Your bid must be strictly lower than the current lowest bid."}, status=status.HTTP_400_BAD_REQUEST)
+                    vendor_id_val = data.get('vendor_id', '')
+                    own_lowest_bid = BidLog.objects.filter(
+                        rfq_id=rfq.id, vendor_id=vendor_id_val, status='Valid'
+                    ).order_by('bid_amount').first() if vendor_id_val else None
+                    if own_lowest_bid and bid_amount >= own_lowest_bid.bid_amount:
+                        BidLog.objects.create(rfq_id=rfq.id, vendor_id=vendor_id_val, vendor_name=data.get('vendor_name', ''), bid_amount=bid_amount, status='Rejected', remarks='Bid not lower than vendor previous bid.')
+                        return Response({"error": f"Your new bid must be lower than your previous bid of ₹{own_lowest_bid.bid_amount:,.2f}."}, status=status.HTTP_400_BAD_REQUEST)
                         
                 elif rfq.bidding_type == 'upward_auction':
-                    highest_bid = BidLog.objects.filter(rfq_id=rfq.id, status='Valid').order_by('-bid_amount').first()
-                    current_highest = highest_bid.bid_amount if highest_bid else rfq.reserve_price
-                    if current_highest is not None and bid_amount <= current_highest:
-                        BidLog.objects.create(rfq_id=rfq.id, vendor_id=data.get('vendor_id', ''), vendor_name=data.get('vendor_name', ''), bid_amount=bid_amount, status='Rejected', remarks='Bid not higher than current best.')
-                        return Response({"error": "Your bid must be strictly higher than the current highest bid."}, status=status.HTTP_400_BAD_REQUEST)
+                    vendor_id_val = data.get('vendor_id', '')
+                    own_highest_bid = BidLog.objects.filter(
+                        rfq_id=rfq.id, vendor_id=vendor_id_val, status='Valid'
+                    ).order_by('-bid_amount').first() if vendor_id_val else None
+                    if own_highest_bid and bid_amount <= own_highest_bid.bid_amount:
+                        BidLog.objects.create(rfq_id=rfq.id, vendor_id=vendor_id_val, vendor_name=data.get('vendor_name', ''), bid_amount=bid_amount, status='Rejected', remarks='Bid not higher than vendor previous bid.')
+                        return Response({"error": f"Your new bid must be higher than your previous bid of ₹{own_highest_bid.bid_amount:,.2f}."}, status=status.HTTP_400_BAD_REQUEST)
                         
                 # Log valid bid
                 BidLog.objects.create(rfq_id=rfq.id, vendor_id=data.get('vendor_id', ''), vendor_name=data.get('vendor_name', ''), bid_amount=bid_amount, status='Valid')
@@ -1507,7 +1654,22 @@ class QuotationViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
     
     def perform_create(self, serializer):
-        serializer.save()
+        rfq_id = self.request.data.get('rfq_id')
+        extra_kwargs = {}
+        target_site = None
+        if rfq_id:
+            try:
+                rfq_obj = RFQ.objects.filter(id=rfq_id).first()
+                if rfq_obj and rfq_obj.site:
+                    target_site = rfq_obj.site
+            except Exception:
+                pass
+        if not target_site and hasattr(self.request.user, 'profile') and getattr(self.request.user.profile, 'site', None):
+            target_site = self.request.user.profile.site
+        if target_site:
+            extra_kwargs['site'] = target_site
+
+        serializer.save(**extra_kwargs)
         rfq_id = self.request.data.get('rfq_id')
         if rfq_id:
             try:
@@ -1596,46 +1758,10 @@ class QuotationViewSet(viewsets.ModelViewSet):
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-from rest_framework.permissions import BasePermission
-
-class BudgetRBACPermission(BasePermission):
-    def has_permission(self, request, view):
-        if not request.user or not request.user.is_authenticated:
-            return False
-            
-        role = request.user.role
-        
-        # 1. View Permissions
-        if view.action in ('list', 'retrieve', 'history'):
-            return role in ('super_admin', 'client_admin', 'admin', 'finance_manager', 'finance_executive', 'cxo', 'cxo_citi', 'cxo_emb', 'project_head', 'facility_manager', 'procurement_manager', 'procurement_executive')
-            
-        # 2. Create Permissions
-        if view.action == 'create':
-            return role in ('super_admin', 'finance_manager', 'finance_executive')
-            
-        # 3. Edit Permissions
-        if view.action in ('update', 'partial_update'):
-            return role in ('super_admin', 'finance_manager', 'finance_executive')
-            
-        # 4. Delete Permissions
-        if view.action == 'destroy':
-            return role in ('super_admin', 'finance_manager')
-            
-        # 5. Import Permissions
-        if view.action == 'import_budgets':
-            return role in ('super_admin', 'finance_manager', 'finance_executive')
-            
-        # 6. Export Permissions
-        if view.action == 'export':
-            return role in ('super_admin', 'client_admin', 'admin', 'finance_manager', 'finance_executive', 'cxo', 'cxo_citi', 'cxo_emb', 'project_head', 'facility_manager', 'procurement_manager', 'procurement_executive')
-            
-        return False
-
-
-class BudgetViewSet(viewsets.ModelViewSet):
+class BudgetViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = Budget.objects.all().order_by('id')
     serializer_class = BudgetSerializer
-    permission_classes = [IsAuthenticated, BudgetRBACPermission]
+    permission_classes = [IsAuthenticated, RBACPermission]
 
     def perform_update(self, serializer):
         from decimal import Decimal
@@ -1817,7 +1943,7 @@ class BudgetViewSet(viewsets.ModelViewSet):
             return Response({'error': f"Budget import error: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class ExpenseViewSet(viewsets.ModelViewSet):
+class ExpenseViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = Expense.objects.all().order_by('-created_at')
     serializer_class = ExpenseSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
@@ -1886,15 +2012,19 @@ class ExpenseViewSet(viewsets.ModelViewSet):
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class PaymentProposalViewSet(viewsets.ModelViewSet):
+class PaymentProposalViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = PaymentProposal.objects.all().order_by('-created_at')
     serializer_class = PaymentProposalSerializer
     permission_classes = [IsAuthenticated, RBACPermission]
 
     @action(detail=True, methods=['post'], url_path='process')
     def process_payment(self, request, pk=None):
-        if request.user.role not in ['finance_manager', 'super_admin', 'client_admin', 'admin']:
-            return Response({'error': 'Only Finance Manager, Tenant Admin, or Admin can process payments.'}, status=status.HTTP_403_FORBIDDEN)
+        from workflows.engine import user_has_module_approve_permission
+        from access_control.models import Role
+        role_obj = Role.objects.filter(role_name=request.user.role, status='Active').first()
+        has_global_pay = bool(role_obj and role_obj.can_manage_payments)
+        if request.user.role != 'super_admin' and not (user_has_module_approve_permission(request.user, 'payments') or has_global_pay):
+            return Response({'error': 'Permission denied. Payment management or approval permission required.'}, status=status.HTTP_403_FORBIDDEN)
         try:
             proposal = self.get_object()
             if proposal.status != 'approved':
@@ -2493,19 +2623,33 @@ def download_purchase_order(request, po_number):
         if wi:
             steps = list(WorkflowStep.objects.filter(instance=wi).order_by('step_sequence'))
 
-        # Fallback to default sequence if no steps/instance exists
+        # Fallback to dynamic site workflow rules if no instance steps exist yet
         if not steps:
+            from workflows.models import WorkflowRule
+            rules_qs = WorkflowRule.objects.filter(module='orders')
+            if getattr(order, 'site_id', None):
+                site_rules = rules_qs.filter(site_id=order.site_id)
+                if site_rules.exists():
+                    rules_qs = site_rules
+                else:
+                    rules_qs = rules_qs.filter(site__isnull=True)
+            else:
+                rules_qs = rules_qs.filter(site__isnull=True)
+
+            rules_list = list(rules_qs.order_by('step_sequence'))
             class MockStep:
                 def __init__(self, role, status='pending', actioned_at=None):
                     self.assigned_role_name = role
                     self.status = status
                     self.actioned_at = actioned_at
-            steps = [
-                MockStep('procurement_manager'),
-                MockStep('facility_manager'),
-                MockStep('project_head'),
-                MockStep('cxo')
-            ]
+
+            if rules_list:
+                steps = [MockStep(r.required_role_name) for r in rules_list]
+            else:
+                steps = [
+                    MockStep('Authorized Signatory'),
+                    MockStep('Approver')
+                ]
 
         # 3. Load workflow history for timestamp matching/fallback
         history = []
@@ -2561,13 +2705,26 @@ def download_purchase_order(request, po_number):
         row_roles = []
         row_timestamps = []
 
-        # Define the exact 4 signature blocks required
-        signature_blocks = [
-            {'label': 'Prepared By', 'role_display': 'Procurement Manager', 'search_roles': ['procurement_manager']},
-            {'label': 'Checked By', 'role_display': 'Facility Manager', 'search_roles': ['facility_manager']},
-            {'label': 'Verified By', 'role_display': 'Project Head', 'search_roles': ['project_head']},
-            {'label': 'Approved By', 'role_display': 'CXO', 'search_roles': ['cxo', 'cxo_citi', 'cxo_emb']}
-        ]
+        # Build signature blocks dynamically from WorkflowSteps if present, else fallback
+        if steps:
+            stage_labels = ['Prepared By', 'Checked By', 'Verified By', 'Approved By']
+            signature_blocks = []
+            for idx, st in enumerate(steps):
+                lbl = stage_labels[idx] if idx < len(stage_labels) else f"Stage {idx + 1}"
+                role_disp = getattr(st, 'stage_name', None) or format_role_name(st.assigned_role_name)
+                signature_blocks.append({
+                    'label': lbl,
+                    'role_display': role_disp,
+                    'search_roles': [st.assigned_role_name.lower().replace(' ', '_')],
+                    'step_obj': st
+                })
+        else:
+            signature_blocks = [
+                {'label': 'Prepared By', 'role_display': 'Procurement Manager', 'search_roles': ['procurement_manager']},
+                {'label': 'Checked By', 'role_display': 'Facility Manager', 'search_roles': ['facility_manager']},
+                {'label': 'Verified By', 'role_display': 'Project Head', 'search_roles': ['project_head']},
+                {'label': 'Approved By', 'role_display': 'CXO', 'search_roles': ['cxo', 'cxo_citi', 'cxo_emb']}
+            ]
 
         for block in signature_blocks:
             row_headers.append(Paragraph(f"<b>{block['label']}</b>", table_cell_style_center))
@@ -2658,3 +2815,284 @@ class ItemCategoryViewSet(viewsets.ModelViewSet):
     queryset = ItemCategory.objects.filter(is_active=True).order_by('name')
     serializer_class = ItemCategorySerializer
     permission_classes = [IsAuthenticated]
+
+
+class AuctionViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
+    from .models import Auction
+    from .serializers import AuctionSerializer
+    queryset = Auction.objects.all().order_by('-created_at')
+    serializer_class = AuctionSerializer
+    permission_classes = [IsAuthenticated, RBACPermission]
+
+    def get_queryset(self):
+        user = self.request.user
+        if getattr(user, 'role', '') == 'vendor':
+            from .models import Auction
+            from vendors.models import Vendor
+            qs = Auction.objects.all().order_by('-created_at')
+            vendor_obj = Vendor.objects.filter(email__iexact=user.email).first()
+            v_id = str(vendor_obj.id) if vendor_obj else str(user.id)
+            if vendor_obj and vendor_obj.site_id:
+                qs = qs.filter(Q(site_id=vendor_obj.site_id) | Q(site__isnull=True))
+            # Show auctions where vendor is invited, or open auctions with no specific vendor list
+            matched_ids = []
+            for a in qs:
+                v_list = a.vendors or []
+                if not v_list:
+                    matched_ids.append(a.id)
+                elif any(str(v.get('vendor_id') or v.get('vendorId') or '') == v_id for v in v_list if isinstance(v, dict)):
+                    matched_ids.append(a.id)
+            return qs.filter(id__in=matched_ids)
+        return super().get_queryset()
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        extra_kwargs = {'created_by': user.email}
+        if user.role != 'super_admin':
+            profile = getattr(user, 'profile', None)
+            if profile and profile.site_id:
+                extra_kwargs['site_id'] = profile.site_id
+        else:
+            req_site = self.request.data.get('site_id') or self.request.data.get('site')
+            if req_site:
+                extra_kwargs['site_id'] = req_site
+        serializer.save(**extra_kwargs)
+
+    @action(detail=True, methods=['post'])
+    def start(self, request, pk=None):
+        auction = self.get_object()
+        if auction.status not in ('scheduled', 'paused'):
+            return Response({'error': f'Cannot start auction in {auction.status} state.'}, status=status.HTTP_400_BAD_REQUEST)
+        from django.utils import timezone as dj_tz
+        auction.status = 'live'
+        auction.started_by = request.user.email
+        if not auction.started_at:
+            auction.started_at = dj_tz.now()
+        auction.save()
+        return Response(self.get_serializer(auction).data)
+
+    @action(detail=True, methods=['post'])
+    def pause(self, request, pk=None):
+        auction = self.get_object()
+        if auction.status != 'live':
+            return Response({'error': 'Only live auctions can be paused.'}, status=status.HTTP_400_BAD_REQUEST)
+        auction.status = 'paused'
+        auction.save(update_fields=['status'])
+        return Response(self.get_serializer(auction).data)
+
+    @action(detail=True, methods=['post'])
+    def extend(self, request, pk=None):
+        auction = self.get_object()
+        minutes = int(request.data.get('minutes', 15))
+        from datetime import timedelta
+        auction.end_time = auction.end_time + timedelta(minutes=minutes)
+        auction.save(update_fields=['end_time'])
+        return Response(self.get_serializer(auction).data)
+
+    @action(detail=True, methods=['post'])
+    def close(self, request, pk=None):
+        auction = self.get_object()
+        auction.status = 'closed'
+        auction.save(update_fields=['status'])
+        return Response(self.get_serializer(auction).data)
+
+    @action(detail=True, methods=['post'], url_path='place-bid')
+    def place_bid(self, request, pk=None):
+        from .models import Auction, BidLog
+        from decimal import Decimal
+        from datetime import timedelta
+        from django.utils import timezone as dj_tz
+
+        auction = Auction.objects.filter(id=pk).first()
+        if not auction:
+            return Response({'error': 'Auction not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if auction.status != 'live':
+            return Response({'error': f'Auction is currently {auction.status}. Bids are only accepted when live.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        now = dj_tz.now()
+        if now < auction.start_time:
+            return Response({'error': 'Auction has not started yet.'}, status=status.HTTP_400_BAD_REQUEST)
+        if now > auction.end_time:
+            auction.status = 'closed'
+            auction.save(update_fields=['status'])
+            return Response({'error': 'Auction has ended. No further bids are accepted.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        bid_amount = Decimal(str(request.data.get('bid_amount', 0)))
+        vendor_id = str(request.data.get('vendor_id') or request.user.id)
+        vendor_name = request.data.get('vendor_name') or getattr(request.user, 'name', '') or request.user.email
+
+        if auction.reserve_price is not None:
+            if auction.auction_mode == 'upward' and bid_amount < auction.reserve_price:
+                return Response({'error': f'Bid must be at least the reserve price of ₹{auction.reserve_price:,.2f}.'}, status=status.HTTP_400_BAD_REQUEST)
+            if auction.auction_mode == 'reverse' and bid_amount > auction.reserve_price:
+                return Response({'error': f'Bid cannot exceed the reserve price of ₹{auction.reserve_price:,.2f}.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        min_step = Decimal(str(auction.min_bid_step or 0))
+        if auction.auction_mode == 'upward':
+            own_best = BidLog.objects.filter(rfq_id=auction.id, vendor_id=vendor_id, status='Valid').order_by('-bid_amount').first()
+            if own_best and bid_amount < own_best.bid_amount + min_step:
+                return Response({'error': f'Your new bid must be at least ₹{(own_best.bid_amount + min_step):,.2f}.'}, status=status.HTTP_400_BAD_REQUEST)
+            if own_best and bid_amount <= own_best.bid_amount:
+                return Response({'error': f'Your new bid must be higher than your previous bid of ₹{own_best.bid_amount:,.2f}.'}, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            own_best = BidLog.objects.filter(rfq_id=auction.id, vendor_id=vendor_id, status='Valid').order_by('bid_amount').first()
+            if own_best and bid_amount > own_best.bid_amount - min_step:
+                return Response({'error': f'Your new bid must be at most ₹{(own_best.bid_amount - min_step):,.2f}.'}, status=status.HTTP_400_BAD_REQUEST)
+            if own_best and bid_amount >= own_best.bid_amount:
+                return Response({'error': f'Your new bid must be lower than your previous bid of ₹{own_best.bid_amount:,.2f}.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        BidLog.objects.create(rfq_id=auction.id, vendor_id=vendor_id, vendor_name=vendor_name, bid_amount=bid_amount, status='Valid')
+
+        # Anti-sniping auto-extension
+        if auction.auto_extend_minutes and (auction.end_time - now).total_seconds() <= auction.auto_extend_minutes * 60:
+            auction.end_time = auction.end_time + timedelta(minutes=auction.auto_extend_minutes)
+            auction.save(update_fields=['end_time'])
+
+        return Response({'message': 'Bid placed successfully.', 'bid_amount': float(bid_amount), 'end_time': auction.end_time})
+
+    @action(detail=True, methods=['get'], url_path='live-room')
+    def live_room(self, request, pk=None):
+        from .models import Auction, BidLog
+        from django.utils import timezone as dj_tz
+
+        auction = Auction.objects.filter(id=pk).first()
+        if not auction:
+            return Response({'error': 'Auction not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        order_by = '-bid_amount' if auction.auction_mode == 'upward' else 'bid_amount'
+        valid_bids = BidLog.objects.filter(rfq_id=auction.id, status='Valid').order_by(order_by, 'timestamp')
+
+        leaderboard = []
+        seen_vendors = set()
+        for bid in valid_bids:
+            if bid.vendor_id in seen_vendors:
+                continue
+            seen_vendors.add(bid.vendor_id)
+            rank_num = len(leaderboard) + 1
+            rank_prefix = 'H' if auction.auction_mode == 'upward' else 'L'
+            leaderboard.append({
+                'rank': rank_num,
+                'rank_label': f'{rank_prefix}{rank_num}',
+                'vendor_id': bid.vendor_id,
+                'vendor_name': bid.vendor_name,
+                'bid_amount': float(bid.bid_amount),
+                'timestamp': bid.timestamp,
+            })
+
+        now = dj_tz.now()
+        time_remaining = max(0, int((auction.end_time - now).total_seconds())) if auction.end_time else 0
+        is_vendor = getattr(request.user, 'role', '') == 'vendor'
+        vendor_id = str(request.query_params.get('vendor_id') or request.user.id)
+        my_entry = next((e for e in leaderboard if str(e['vendor_id']) == vendor_id), None)
+
+        return Response({
+            'auction': self.get_serializer(auction).data,
+            'time_remaining_seconds': time_remaining,
+            'total_bidders': len(leaderboard),
+            'user_rank_label': my_entry['rank_label'] if my_entry else None,
+            'user_bid_amount': my_entry['bid_amount'] if my_entry else None,
+            'leaderboard': [] if is_vendor else leaderboard,
+        })
+
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def award(self, request, pk=None):
+        from .models import Indent, PurchaseOrder
+        from .serializers import PurchaseOrderSerializer
+        from decimal import Decimal
+        from datetime import date, timedelta
+        from django.utils import timezone as dj_tz
+
+        auction = self.get_object()
+        vendor_id = request.data.get('vendor_id')
+        vendor_name = request.data.get('vendor_name') or 'Selected Vendor'
+        winning_amount = Decimal(str(request.data.get('winning_amount') or 0))
+        gst_percent = Decimal(str(request.data.get('gst_percent') or 18))
+        payment_terms = request.data.get('payment_terms') or 'Net 30 Days'
+        delivery_date = request.data.get('delivery_date') or (date.today() + timedelta(days=14)).isoformat()
+        remarks = request.data.get('remarks') or f"Awarded from Live Auction {auction.id}"
+
+        auction.winner_vendor_id = vendor_id
+        auction.winner_vendor_name = vendor_name
+        auction.winning_amount = winning_amount
+        auction.status = 'awarded'
+        auction.save()
+
+        # Build PO line items from linked Indent if available, else from auction title
+        po_items = []
+        linked_indent = Indent.objects.filter(id=auction.rfq_id).first() if auction.rfq_id else None
+        if linked_indent and isinstance(linked_indent.items, list) and len(linked_indent.items) > 0:
+            total_qty = sum(float(it.get('quantity') or it.get('qty') or 1) for it in linked_indent.items) or 1
+            for it in linked_indent.items:
+                qty = float(it.get('quantity') or it.get('qty') or 1)
+                rate = float(it.get('rate') or it.get('unit_price') or it.get('estimated_unit_cost') or (float(winning_amount) / total_qty))
+                amt = round(qty * rate, 2)
+                name = it.get('itemName') or it.get('item_name') or it.get('name') or auction.title
+                item_id = it.get('itemId') or it.get('item_id') or it.get('id') or auction.id
+                uom = it.get('uom') or 'Unit'
+                po_items.append({
+                    'itemId': item_id,
+                    'item_id': item_id,
+                    'itemName': name,
+                    'item_name': name,
+                    'quantity': qty,
+                    'uom': uom,
+                    'rate': round(rate, 2),
+                    'unit_price': round(rate, 2),
+                    'amount': amt,
+                    'total': amt,
+                    'deliveredQty': 0,
+                })
+        else:
+            po_items = [{
+                'itemId': auction.id,
+                'item_id': auction.id,
+                'itemName': auction.title,
+                'item_name': auction.title,
+                'quantity': 1,
+                'uom': 'Lot',
+                'rate': float(winning_amount),
+                'unit_price': float(winning_amount),
+                'amount': float(winning_amount),
+                'total': float(winning_amount),
+                'deliveredQty': 0,
+            }]
+
+        gst_amount = (winning_amount * gst_percent / Decimal('100')).quantize(Decimal('0.01'))
+        net_value = (winning_amount + gst_amount).quantize(Decimal('0.01'))
+        po_id = f"PO-{int(dj_tz.now().timestamp())}"
+
+        po = PurchaseOrder.objects.create(
+            id=po_id,
+            site=auction.site,
+            type='material',
+            vendor=str(vendor_id or ''),
+            vendor_name=vendor_name,
+            linked_rfq=auction.rfq_id or auction.id,
+            start_date=date.today(),
+            end_date=delivery_date,
+            items=po_items,
+            total_value=winning_amount,
+            taxes=gst_amount,
+            net_value=net_value,
+            category=getattr(linked_indent, 'category', 'General') if linked_indent else 'General',
+            tower=getattr(linked_indent, 'tower', '') if linked_indent else '',
+            status='pending_approval',
+            created_by=request.user.email,
+        )
+
+        try:
+            from workflows.models import WorkflowRule
+            from workflows.engine import initialize_workflow
+            if WorkflowRule.objects.filter(module='orders').exists():
+                initialize_workflow('orders', po.id, request.user)
+                po.refresh_from_db()
+        except Exception as wf_err:
+            import logging
+            logging.getLogger(__name__).warning(f"Optional PO workflow init skipped: {wf_err}")
+
+        return Response({
+            'auction': self.get_serializer(auction).data,
+            'po': PurchaseOrderSerializer(po).data,
+            'message': f'Auction awarded and Purchase Order {po.id} created.',
+        })

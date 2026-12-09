@@ -17,41 +17,133 @@ MODULE_MODELS = {
     'payments': 'procurement.PaymentProposal',
     'rfqs': 'procurement.RFQ',
     'budgets': 'procurement.Budget',
+    'grns': 'inventory.GRN',
+    'inspections': 'inventory.ProductInspection',
 }
 
-DEFAULT_WORKFLOWS = {
-    'indents': [
-        {'role': 'store_keeper', 'sla': 24},
-        {'role': 'procurement_manager', 'sla': 24},
-        {'role': 'facility_manager', 'sla': 24},
-    ],
-    'rfqs': [
-        {'role': 'procurement_manager', 'sla': 24},
-        {'role': 'facility_manager', 'sla': 24},
-        {'role': 'project_head', 'sla': 24},
-        {'role': 'cxo_citi', 'sla': 24},
-        {'role': 'cxo_emb', 'sla': 24},
-    ],
-    'orders': [
-        {'role': 'finance_executive', 'sla': 24},
-        {'role': 'finance_manager', 'sla': 24},
-        {'role': 'cxo_citi', 'sla': 24},
-        {'role': 'cxo_emb', 'sla': 24},
-    ],
-    'invoices': [
-        {'role': 'finance_executive', 'sla': 24},
-        {'role': 'finance_manager', 'sla': 24},
-        {'role': 'cxo_citi', 'sla': 24},
-        {'role': 'cxo_emb', 'sla': 24},
-    ],
-    'expenses': [],
-    'payments': [
-        {'role': 'finance_manager', 'sla': 24},
-        {'role': 'cxo_citi', 'sla': 24},
-        {'role': 'cxo_emb', 'sla': 24},
-    ],
-    'budgets': [],
+# Mapping from workflow module keys to RBAC feature keys
+MODULE_FEATURE_KEYS = {
+    'indents': 'procurement:indents',
+    'orders': 'procurement:orders',
+    'invoices': 'procurement:billing',
+    'expenses': 'procurement:expenses',
+    'payments': 'procurement:payments',
+    'rfqs': 'procurement:rfqs',
+    'budgets': 'procurement:budgets',
+    'grns': 'procurement:grn',
+    'inspections': 'procurement:qc',
 }
+
+
+def get_user_role_name(user):
+    """Resolve the effective RBAC role name for a user."""
+    profile = getattr(user, 'profile', None)
+    if profile and getattr(profile, 'role', None):
+        return profile.role.role_name
+    return getattr(user, 'role', '')
+
+
+def user_has_module_approve_permission(user, module_key, required_permission=None):
+    """Check RBAC RoleAccessMapping / RoleModulePermission for approval authority."""
+    user_role = get_user_role_name(user)
+    if user_role == 'super_admin' or getattr(user, 'role', '') == 'super_admin':
+        return True
+
+    feature_key = required_permission or MODULE_FEATURE_KEYS.get(module_key, f'procurement:{module_key}')
+    try:
+        from access_control.models import Role, RoleModulePermission
+        from setups.models import RoleAccessMapping
+
+        profile = getattr(user, 'profile', None)
+        role_obj = getattr(profile, 'role', None) if profile else None
+        if not role_obj:
+            role_obj = Role.objects.filter(role_name=user_role, status='Active').first()
+        if not role_obj or role_obj.status != 'Active':
+            return False
+
+        dept = getattr(profile, 'department', None) if profile else None
+        mapping = None
+        if dept:
+            mapping = RoleAccessMapping.objects.filter(role=role_obj, department=dept).first()
+        if not mapping:
+            mapping = RoleAccessMapping.objects.filter(role=role_obj, department=None).first()
+
+        if mapping and mapping.permissions:
+            feat_perms = mapping.permissions.get(feature_key, {})
+            if feat_perms.get('approve'):
+                return True
+
+        return RoleModulePermission.objects.filter(
+            role=role_obj, module_key=feature_key, can_approve=True
+        ).exists()
+    except Exception as e:
+        logger.error(f"RBAC permission check error: {e}")
+        return False
+
+
+def can_user_action_step(user, step, doc=None):
+    """
+    Dynamically validate whether `user` is authorized to action `step`
+    based on RBAC roles, permissions, and reporting hierarchy.
+    """
+    user_role = get_user_role_name(user)
+    raw_role = getattr(user, 'role', '')
+    if user_role == 'super_admin' or raw_role == 'super_admin':
+        return True
+
+    # STRICT SITE BOUNDARY: User's site must match step instance's site
+    if user_role != 'super_admin' and raw_role != 'super_admin':
+        instance = getattr(step, 'instance', None)
+        instance_site_id = getattr(instance, 'site_id', None) if instance else None
+        user_profile = getattr(user, 'profile', None)
+        user_site_id = getattr(user_profile, 'site_id', None) if user_profile else None
+        if instance_site_id and user_site_id and instance_site_id != user_site_id:
+            return False
+        if instance_site_id and not user_site_id:
+            return False
+
+    assignment_type = getattr(step, 'assignment_type', 'role') or 'role'
+
+    if assignment_type == 'reporting_manager':
+        return step.assigned_user_id is not None and str(step.assigned_user_id) == str(user.id)
+
+    if assignment_type == 'permission':
+        return user_has_module_approve_permission(
+            user, step.instance.module, getattr(step, 'required_permission', None)
+        )
+
+    # Default: role-based assignment (also allow explicit assigned_user match)
+    if step.assigned_user_id and str(step.assigned_user_id) == str(user.id):
+        return True
+
+    user_role_lower = user_role.lower().strip()
+    raw_role_lower = raw_role.lower().strip()
+    assigned_lower = step.assigned_role_name.lower().strip()
+    role_matches = (
+        user_role_lower == assigned_lower
+        or raw_role_lower == assigned_lower
+        or user_role_lower.replace(' ', '_').replace('-', '_') == assigned_lower.replace(' ', '_').replace('-', '_')
+        or raw_role_lower.replace(' ', '_').replace('-', '_') == assigned_lower.replace(' ', '_').replace('-', '_')
+    )
+    if not role_matches:
+        # Dynamic RBAC fallback: allow user if they have approval permission on the module within the site
+        module_name = getattr(step.instance, 'module', None)
+        if module_name and user_has_module_approve_permission(user, module_name):
+            return True
+        if user_role in ('admin', 'client_admin'):
+            return True
+        return False
+
+    # Verify Role is active if present in access_control.Role
+    try:
+        from access_control.models import Role
+        role_obj = Role.objects.filter(role_name=step.assigned_role_name).first()
+        if role_obj and role_obj.status != 'Active':
+            return False
+    except Exception:
+        pass
+
+    return True
 
 def get_model_class(module_key):
     model_path = MODULE_MODELS.get(module_key)
@@ -172,11 +264,31 @@ def initialize_workflow(module_key, entity_id, created_by_user):
     
     doc.approval_level = 1
 
+    # Determine document site and creator profile
+    creator_profile = getattr(created_by_user, 'profile', None)
+    doc_site = getattr(doc, 'site', None)
+    doc_site_id = getattr(doc, 'site_id', None) or (doc_site.id if doc_site else None)
+    if not doc_site_id and creator_profile:
+        doc_site_id = getattr(creator_profile, 'site_id', None)
+    if doc_site_id and not doc_site:
+        try:
+            from organizations.models import Site
+            doc_site = Site.objects.filter(id=doc_site_id).first()
+        except Exception:
+            pass
+
+    if doc_site and not getattr(doc, 'site_id', None) and hasattr(doc, 'site'):
+        try:
+            doc.site = doc_site
+            doc.save(update_fields=['site'])
+        except Exception:
+            pass
+
     # Check for existing workflow instance
     instance, created = WorkflowInstance.objects.update_or_create(
         module=module_key,
         entity_id=str(entity_id),
-        defaults={'status': 'pending'}
+        defaults={'status': 'pending', 'site': doc_site}
     )
 
     # Clean old steps
@@ -186,6 +298,7 @@ def initialize_workflow(module_key, entity_id, created_by_user):
     from .models import WorkflowRule
     from decimal import Decimal
     from rest_framework.exceptions import ValidationError
+    from django.db.models import Q
 
     # Helper to determine document value
     def get_document_amount(document):
@@ -196,81 +309,184 @@ def initialize_workflow(module_key, entity_id, created_by_user):
         return Decimal(str(v)) if v else Decimal('0.00')
 
     doc_amount = get_document_amount(doc)
-    
-    db_rules = WorkflowRule.objects.filter(module=module_key).order_by('step_sequence')
-    raw_steps = []
-    
+    doc_type = (getattr(doc, 'type', None) or getattr(doc, 'budget_type', None) or '').lower()
+
+    # Scope workflow rules strictly to document/creator site
+    db_rules = WorkflowRule.objects.filter(module=module_key)
+    if doc_site_id:
+        site_rules = db_rules.filter(site_id=doc_site_id)
+        if site_rules.exists():
+            db_rules = site_rules
+        else:
+            db_rules = db_rules.filter(site__isnull=True)
+    else:
+        db_rules = db_rules.filter(site__isnull=True)
+
+    db_rules = db_rules.order_by('step_sequence', 'id')
+
+    # Check if department-specific workflow rules exist for the creator's department
+    creator_dept_id = getattr(creator_profile, 'department_id', None) if creator_profile else None
+    if creator_dept_id:
+        dept_rules = db_rules.filter(department_id=creator_dept_id)
+        if dept_rules.exists():
+            db_rules = dept_rules
+        else:
+            db_rules = db_rules.filter(department_id__isnull=True)
+    else:
+        dept_free_rules = db_rules.filter(department_id__isnull=True)
+        if dept_free_rules.exists():
+            db_rules = dept_free_rules
+
     if not db_rules.exists():
         raise ValidationError(f"No workflow configured for {module_key}. Please contact the administrator.")
 
-    filtered_rules = [
-        rule for rule in db_rules 
-        if Decimal(str(rule.min_amount)) <= doc_amount <= Decimal(str(rule.max_amount))
-    ]
-    
+    filtered_rules = []
+    for rule in db_rules:
+        if not (Decimal(str(rule.min_amount)) <= doc_amount <= Decimal(str(rule.max_amount))):
+            continue
+        cond = (getattr(rule, 'conditional_type', 'always') or 'always').lower()
+        if cond == 'capex_only' and doc_type != 'capex':
+            continue
+        if cond == 'opex_only' and doc_type != 'opex':
+            continue
+        filtered_rules.append(rule)
+
     if not filtered_rules:
-        # Option B: Block submission if no workflow covers this amount
         raise ValidationError(f"No workflow configured for document amount ₹{doc_amount:,.2f} in {module_key}. Please contact the administrator.")
-        
-    for rule in filtered_rules:
-        raw_steps.append({
-            'role': rule.required_role_name,
-            'sla': rule.sla_hours,
-            'sequence': rule.step_sequence
-        })
 
-    # Validation to ensure users exist for all required roles in the workflow
-    for rs in raw_steps:
-        assigned_user = User.objects.filter(role=rs['role'], is_active=True).first()
-        if not assigned_user:
-            logger.warning(f"No user configured for role {rs['role']} in workflow {module_key}")
+    # Normalize step_sequence while preserving parallel rules sharing the same rule.step_sequence
+    unique_seqs = sorted({r.step_sequence for r in filtered_rules})
+    seq_map = {orig_seq: idx + 1 for idx, orig_seq in enumerate(unique_seqs)}
 
-    sequence = 1
     steps_to_create = []
-    
-    for rs in raw_steps:
-        due = timezone.now() + timezone.timedelta(hours=rs['sla'])
-        
+    for rule in filtered_rules:
+        norm_seq = seq_map[rule.step_sequence]
+        due = timezone.now() + timezone.timedelta(hours=rule.sla_hours)
+        assignment_type = getattr(rule, 'assignment_type', 'role') or 'role'
+        execution_type = getattr(rule, 'execution_type', 'sequential') or 'sequential'
+        required_perm = getattr(rule, 'required_permission', None)
+        stage_name = getattr(rule, 'stage_name', None) or (
+            'Reporting Manager' if assignment_type == 'reporting_manager'
+            else rule.required_role_name.replace('_', ' ').title()
+        )
+        raw_slug = getattr(rule, 'stage_slug', None) or rule.required_role_name or stage_name
+        stage_slug = raw_slug.strip().lower().replace(' ', '_').replace('-', '_')
+
         assigned_user = None
-        if rs['role'] == 'vendor' and module_key == 'orders':
-            vendor_id = getattr(doc, 'vendor', None)
-            if vendor_id:
-                try:
-                    from vendors.models import Vendor
-                    vendor_obj = Vendor.objects.filter(id=vendor_id).first()
-                    if vendor_obj and vendor_obj.email:
-                        assigned_user = User.objects.filter(email=vendor_obj.email).first()
-                except Exception as e:
-                    logger.error(f"Failed to lookup vendor user: {e}")
-        
+        assigned_role_name = rule.required_role_name or 'approver'
+
+        if assignment_type == 'reporting_manager':
+            mgr = getattr(creator_profile, 'reporting_manager', None) if creator_profile else None
+            if mgr and mgr.is_active:
+                assigned_user = mgr
+                assigned_role_name = get_user_role_name(mgr) or 'reporting_manager'
+            else:
+                # Fallback to role within site first
+                if doc_site_id:
+                    assigned_user = User.objects.filter(
+                        is_active=True, profile__site_id=doc_site_id
+                    ).filter(
+                        Q(role__iexact=assigned_role_name) | Q(profile__role__role_name__iexact=assigned_role_name)
+                    ).first()
+                if not assigned_user:
+                    assigned_user = User.objects.filter(
+                        is_active=True
+                    ).filter(
+                        Q(role__iexact=assigned_role_name) | Q(profile__role__role_name__iexact=assigned_role_name)
+                    ).first()
+        elif assignment_type == 'permission':
+            # Find an active user whose RBAC role grants approval permission
+            candidates = User.objects.filter(is_active=True).select_related('profile__role')
+            if doc_site_id:
+                candidates = candidates.filter(profile__site_id=doc_site_id)
+            for candidate in candidates:
+                if user_has_module_approve_permission(candidate, module_key, required_perm):
+                    assigned_user = candidate
+                    assigned_role_name = get_user_role_name(candidate) or assigned_role_name
+                    break
+        else:
+            if assigned_role_name == 'vendor' and module_key == 'orders':
+                vendor_id = getattr(doc, 'vendor', None)
+                if vendor_id:
+                    try:
+                        from vendors.models import Vendor
+                        vendor_obj = Vendor.objects.filter(id=vendor_id).first()
+                        if vendor_obj and vendor_obj.email:
+                            assigned_user = User.objects.filter(email=vendor_obj.email).first()
+                    except Exception as e:
+                        logger.error(f"Failed to lookup vendor user: {e}")
+
+            if not assigned_user and doc_site_id:
+                # First check within document's site
+                site_users = User.objects.filter(is_active=True, profile__site_id=doc_site_id).select_related('profile__role')
+                doc_dept = getattr(doc, 'department', None)
+                if doc_dept:
+                    assigned_user = site_users.filter(
+                        Q(role__iexact=assigned_role_name) | Q(profile__role__role_name__iexact=assigned_role_name),
+                        department__iexact=doc_dept
+                    ).first()
+                if not assigned_user:
+                    assigned_user = site_users.filter(
+                        Q(role__iexact=assigned_role_name) | Q(profile__role__role_name__iexact=assigned_role_name)
+                    ).first()
+                if not assigned_user:
+                    for candidate in site_users:
+                        if user_has_module_approve_permission(candidate, module_key):
+                            assigned_user = candidate
+                            break
+
+            if not assigned_user:
+                # Global fallback if no site-specific user found
+                doc_dept = getattr(doc, 'department', None)
+                if doc_dept:
+                    assigned_user = User.objects.filter(
+                        is_active=True, department__iexact=doc_dept
+                    ).filter(
+                        Q(role__iexact=assigned_role_name) | Q(profile__role__role_name__iexact=assigned_role_name)
+                    ).first()
+                if not assigned_user:
+                    assigned_user = User.objects.filter(
+                        is_active=True
+                    ).filter(
+                        Q(role__iexact=assigned_role_name) | Q(profile__role__role_name__iexact=assigned_role_name)
+                    ).first()
+
         if not assigned_user:
-            assigned_user = User.objects.filter(role=rs['role'], is_active=True).first()
-            
+            logger.warning(f"No user configured for role/assignment '{assigned_role_name}' in workflow {module_key}")
+
         step = WorkflowStep(
             instance=instance,
-            step_sequence=sequence,
-            assigned_role_name=rs['role'],
+            step_sequence=norm_seq,
+            assigned_role_name=assigned_role_name,
+            stage_name=stage_name,
+            stage_slug=stage_slug,
+            assignment_type=assignment_type,
+            required_permission=required_perm,
+            execution_type=execution_type,
+            parallel_group=getattr(rule, 'parallel_group', None),
             assigned_user=assigned_user,
-            status='pending' if sequence == 1 else 'queued',
-            sla_hours=rs['sla'],
+            status='pending' if norm_seq == 1 else 'queued',
+            sla_hours=rule.sla_hours,
             due_at=due
         )
         steps_to_create.append(step)
-        sequence += 1
 
     WorkflowStep.objects.bulk_create(steps_to_create)
 
-    # Set document routing state
-    if steps_to_create:
-        db_first_step = WorkflowStep.objects.filter(instance=instance, step_sequence=1).first()
-        doc.current_approver = db_first_step.assigned_role_name if db_first_step else 'None'
-        doc.next_role = steps_to_create[1].assigned_role_name if len(steps_to_create) > 1 else 'None'
-        doc.status = f"pending_{doc.current_approver}" if doc.current_approver != 'None' else 'pending_approval'
+    # Set document routing state dynamically from first pending step(s)
+    first_steps = list(WorkflowStep.objects.filter(instance=instance, step_sequence=1))
+    if first_steps:
+        first_step = first_steps[0]
+        second_step = WorkflowStep.objects.filter(instance=instance, step_sequence=2).first()
+        doc.current_approver = ', '.join([s.assigned_role_name for s in first_steps])
+        doc.next_role = second_step.assigned_role_name if second_step else 'None'
+        first_slug = (first_step.stage_slug or first_step.assigned_role_name or 'approval').strip().lower().replace(' ', '_').replace('-', '_')
+        doc.status = f"pending_{first_slug}" if first_slug and first_slug != 'None' else 'pending_approval'
     else:
         doc.current_approver = 'None'
         doc.next_role = 'None'
         doc.status = 'approved'
-    
+
     doc.workflow_history = [{
         'user': created_by_user.email,
         'action': 'Submitted',
@@ -282,9 +498,9 @@ def initialize_workflow(module_key, entity_id, created_by_user):
             update_budget_consumption(doc, 'commit')
     doc.save()
 
-    if steps_to_create and db_first_step:
+    for fs in first_steps:
         try:
-            trigger_next_approver_email(db_first_step, doc)
+            trigger_next_approver_email(fs, doc)
         except Exception as e:
             logger.error(f"Failed to trigger initial approver email: {e}")
 
@@ -303,18 +519,14 @@ def action_workflow_step(step_id, action_type, user, comments='', justification=
     doc = get_document(instance.module, instance.entity_id)
     prev_status = doc.status
 
-    # Validate roles
-    required_role = step.assigned_role_name
-    user_role = user.role
-    
-    role_allowed = False
-    if user_role == 'super_admin':
-        role_allowed = True
-    elif user_role == required_role:
-        role_allowed = True
-            
-    if not role_allowed:
-        raise PermissionError(f"Action requires role '{required_role}' (Current user role: '{user_role}', email: '{user.email}')")
+    # Validate roles, RBAC permissions, and reporting hierarchy dynamically
+    if not can_user_action_step(user, step, doc):
+        required_role = step.assigned_role_name
+        user_role = get_user_role_name(user)
+        raise PermissionError(
+            f"Action requires role/permission '{required_role}' "
+            f"(Current user role: '{user_role}', email: '{user.email}')"
+        )
 
     if action_type == 'hold':
         step.status = 'escalated'
@@ -490,100 +702,85 @@ def action_workflow_step(step_id, action_type, user, comments='', justification=
         WorkflowStep.objects.filter(instance=instance, status='pending').update(status='cancelled')
         return doc
 
-    # Parallel CXO Approval Check for Invoices and Payments
-    if instance.module in ('invoices', 'payments') and step.assigned_role_name in ('cxo_citi', 'cxo_emb'):
-        other_cxo = 'cxo_emb' if step.assigned_role_name == 'cxo_citi' else 'cxo_citi'
-        other_step = WorkflowStep.objects.filter(instance=instance, assigned_role_name=other_cxo).first()
-        
-        if other_step and other_step.status == 'approved':
-            # Both approved! Continue to approve the whole document
-            doc.status = 'approved'
-            if instance.module == 'invoices':
-                update_budget_consumption(doc, 'actualize')
-            doc.current_approver = None
-            doc.next_role = None
-            doc.approved_by = f"{other_step.actioned_by.email if other_step.actioned_by else ''}, {user.email}".strip(", ")
-            doc.approved_at = timezone.now()
-            doc.save()
-            instance.status = 'approved'
-            instance.save()
-        else:
-            doc.status = 'WAITING_FOR_DUAL_CXO_APPROVAL'
-            doc.current_approver = other_cxo
-            doc.next_role = 'None'
-            doc.save()
-            if other_step:
-                try:
-                    trigger_next_approver_email(other_step, doc)
-                except Exception:
-                    pass
+    # Generic Parallel Stage Completion Check:
+    # If there are other pending steps at the same step_sequence, wait for them before advancing.
+    sibling_pending = WorkflowStep.objects.filter(
+        instance=instance,
+        step_sequence=step.step_sequence,
+        status='pending'
+    ).exclude(id=step.id)
+
+    if sibling_pending.exists():
+        remaining_roles = [s.assigned_role_name for s in sibling_pending]
+        slug = step.stage_slug or step.assigned_role_name
+        doc.status = f"waiting_parallel_{slug}"
+        doc.current_approver = ', '.join(remaining_roles)
+        next_after = WorkflowStep.objects.filter(
+            instance=instance,
+            step_sequence__gt=step.step_sequence
+        ).order_by('step_sequence').first()
+        doc.next_role = next_after.assigned_role_name if next_after else 'None'
+        doc.save()
         return doc
 
-    next_step = WorkflowStep.objects.filter(
-        instance=instance, 
-        step_sequence=step.step_sequence + 1
-    ).first()
+    # Advance to next sequence level (supports both sequential single step and parallel multi-step)
+    next_steps = list(WorkflowStep.objects.filter(
+        instance=instance,
+        step_sequence__gt=step.step_sequence,
+        status='queued'
+    ).order_by('step_sequence'))
 
-    if next_step:
-        if instance.module in ('invoices', 'payments') and next_step.assigned_role_name in ('cxo_citi', 'cxo_emb'):
-            cxo_steps = WorkflowStep.objects.filter(instance=instance, assigned_role_name__in=['cxo_citi', 'cxo_emb'])
-            for cs in cxo_steps:
-                cs.status = 'pending'
-                cs.due_at = timezone.now() + timezone.timedelta(hours=cs.sla_hours)
-                cs.save()
-                try:
-                    trigger_next_approver_email(cs, doc)
-                except Exception:
-                    pass
-            doc.status = 'DUAL_CXO_REVIEW'
-            doc.current_approver = 'cxo_citi, cxo_emb'
-            doc.next_role = 'None'
-            doc.approval_level = next_step.step_sequence
-            doc.save()
-            return doc
+    if next_steps:
+        next_seq = next_steps[0].step_sequence
+        active_next_steps = [s for s in next_steps if s.step_sequence == next_seq]
 
-        next_step.status = 'pending'
-        next_step.due_at = timezone.now() + timezone.timedelta(hours=next_step.sla_hours)
-        next_step.save()
+        for ns in active_next_steps:
+            ns.status = 'pending'
+            ns.due_at = timezone.now() + timezone.timedelta(hours=ns.sla_hours)
+            ns.save()
 
-        doc.approval_level = next_step.step_sequence
-        doc.current_approver = next_step.assigned_role_name
+        primary_next = active_next_steps[0]
+        doc.approval_level = next_seq
+        doc.current_approver = ', '.join([s.assigned_role_name for s in active_next_steps])
 
-        if instance.module == 'indents':
-            if step.assigned_role_name == 'store_keeper':
-                doc.status = 'pending_procurement_manager'
-            elif step.assigned_role_name == 'procurement_manager':
-                doc.status = 'pending_facility_manager'
-        elif instance.module == 'orders':
-            if next_step.assigned_role_name == 'vendor':
-                doc.status = 'approved'
-        
-        if instance.module not in ('indents', 'orders'):
-            doc.status = f"pending_{next_step.assigned_role_name}"
-            
+        if len(active_next_steps) > 1:
+            slug = primary_next.stage_slug or f"stage_{next_seq}"
+            doc.status = f"pending_parallel_{slug}"
+        elif instance.module == 'orders' and primary_next.assigned_role_name == 'vendor':
+            doc.status = 'approved'
+        else:
+            slug = primary_next.stage_slug or primary_next.assigned_role_name
+            doc.status = f"pending_{slug}"
+
         future_step = WorkflowStep.objects.filter(
-            instance=instance, 
-            step_sequence=next_step.step_sequence + 1
-        ).first()
+            instance=instance,
+            step_sequence__gt=next_seq
+        ).order_by('step_sequence').first()
         doc.next_role = future_step.assigned_role_name if future_step else 'None'
         doc.save()
-        try:
-            trigger_next_approver_email(next_step, doc)
-        except Exception as e:
-            logger.error(f"Failed to trigger next approver email: {e}")
+
+        for ns in active_next_steps:
+            try:
+                trigger_next_approver_email(ns, doc)
+            except Exception as e:
+                logger.error(f"Failed to trigger next approver email: {e}")
     else:
         if instance.module == 'rfqs':
             doc.status = 'AWARD_READY'
-        elif instance.module == 'orders':
-            doc.status = 'approved'
         else:
             doc.status = 'approved'
             if instance.module == 'invoices':
                 update_budget_consumption(doc, 'actualize')
-            
+
+        # Collect all approvers across steps for audit summary
+        all_approved_emails = [
+            s.actioned_by.email for s in WorkflowStep.objects.filter(
+                instance=instance, status='approved'
+            ).select_related('actioned_by') if s.actioned_by
+        ]
         doc.current_approver = None
         doc.next_role = None
-        doc.approved_by = user.email
+        doc.approved_by = ', '.join(dict.fromkeys(all_approved_emails)) or user.email
         doc.approved_at = timezone.now()
         if instance.module == 'orders':
             if doc.status in ('approved', 'closed', 'vendor_accepted') and prev_status not in ('approved', 'closed', 'vendor_accepted'):
@@ -634,38 +831,26 @@ def trigger_next_approver_email(step, doc):
         document_id = doc.id
         title = f"{module_name[:-1].upper() if module_name.endswith('s') else module_name.upper()} Approval Required"
         
-        # Build portal link
+        # Build portal link dynamically and attach one-click email approval token
         from utils.email_helper import get_document_link
         portal_link = get_document_link(module_name, document_id)
-        
-        # Override link for CXO roles to point to relevant page with specific base URL
-        user_role = getattr(user, 'role', '')
-        if user_role in ('cxo_citi', 'cxo_emb') or step.assigned_role_name in ('cxo_citi', 'cxo_emb'):
-            base_url = "https://procurement.vibesandbox.live"
-            if module_name == 'rfqs':
-                portal_link = f"{base_url}/tendering/rfq"
-            elif module_name == 'invoices':
-                portal_link = f"{base_url}/billing/invoices/{document_id}"
-            elif module_name == 'payments':
-                portal_link = f"{base_url}/payments/proposals/{document_id}"
-            else:
-                portal_link = f"{base_url}/dashboard"
-                
-            from rest_framework_simplejwt.tokens import AccessToken
-            from datetime import timedelta
-            token = AccessToken()
-            token["user_id"] = str(user.id)
-            token["role"] = user.role
-            token["approval_role"] = step.assigned_role_name
-            token["module"] = module_name
-            token["document_id"] = str(doc.id)
-            token["approval_link"] = True
-            token["purpose"] = "email_approval"
 
-            token_lifetime_secs = getattr(settings, 'EMAIL_APPROVAL_TOKEN_LIFETIME_SECONDS', 3600)
-            token.set_exp(lifetime=timedelta(seconds=token_lifetime_secs))
-            
-            portal_link = f"{portal_link}?token={str(token)}"
+        from rest_framework_simplejwt.tokens import AccessToken
+        from datetime import timedelta
+        token = AccessToken()
+        token["user_id"] = str(user.id)
+        token["role"] = get_user_role_name(user)
+        token["approval_role"] = step.assigned_role_name
+        token["module"] = module_name
+        token["document_id"] = str(doc.id)
+        token["approval_link"] = True
+        token["purpose"] = "email_approval"
+
+        token_lifetime_secs = getattr(settings, 'EMAIL_APPROVAL_TOKEN_LIFETIME_SECONDS', 3600)
+        token.set_exp(lifetime=timedelta(seconds=token_lifetime_secs))
+
+        sep = '&' if '?' in portal_link else '?'
+        portal_link = f"{portal_link}{sep}token={str(token)}"
         # Direct relative path for in-app navigation
         mod_norm = module_name.lower().replace('-', '_').rstrip('s')
         if mod_norm in ('payment_proposal', 'payment_proposals', 'payment'):
@@ -702,7 +887,8 @@ def trigger_next_approver_email(step, doc):
                          getattr(doc, 'amount', None))))
                          
         created_by = getattr(doc, 'created_by', '')
-        stage_name = f"Level {step.step_sequence} - {step.assigned_role_name.replace('_', ' ').title()}"
+        display_stage = getattr(step, 'stage_name', None) or step.assigned_role_name.replace('_', ' ').title()
+        stage_name = f"Level {step.step_sequence} - {display_stage}"
         
         send_workflow_approval_email(
             user=user,

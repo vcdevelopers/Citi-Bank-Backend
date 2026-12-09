@@ -28,18 +28,17 @@ class RoleViewSet(viewsets.ModelViewSet):
             # Super admin can filter by org/site via query params
             org_id = self.request.query_params.get('organization_id')
             site_id = self.request.query_params.get('site_id')
-            if org_id:
-                queryset = queryset.filter(Q(organization_id=org_id) | Q(organization__isnull=True))
             if site_id:
                 queryset = queryset.filter(site_id=site_id)
+            elif org_id:
+                queryset = queryset.filter(organization_id=org_id)
         else:
-            # Normal admin: scoped strictly to their own org + site
             profile = getattr(user, 'profile', None)
-            if profile:
-                if profile.organization_id:
-                    queryset = queryset.filter(organization_id=profile.organization_id)
-                if profile.site_id:
-                    queryset = queryset.filter(site_id=profile.site_id)
+            if not profile or not profile.site_id:
+                return queryset.none()
+            # Strict site isolation: user sees ONLY roles created specifically for their own site.
+            # Global roles (where site is null) are NOT displayed in site.
+            queryset = queryset.filter(site_id=profile.site_id)
         return queryset
 
     def create(self, request, *args, **kwargs):
@@ -52,10 +51,11 @@ class RoleViewSet(viewsets.ModelViewSet):
             organization_id = request.data.get('organization_id')
             site_id = request.data.get('site_id')
         else:
-            # Normal admin: ALWAYS use their own org/site — cannot override
             profile = getattr(request.user, 'profile', None)
-            organization_id = profile.organization_id if profile else None
-            site_id = profile.site_id if profile else None
+            if not profile or not profile.site_id:
+                return Response({'error': 'You must belong to a site to create a role.'}, status=status.HTTP_403_FORBIDDEN)
+            organization_id = profile.organization_id
+            site_id = profile.site_id
 
         department_id = request.data.get('department_id')
 
@@ -125,6 +125,18 @@ class RoleViewSet(viewsets.ModelViewSet):
                      
         return response
 
+    @action(detail=False, methods=['post'], url_path='bulk-delete')
+    def bulk_delete(self, request):
+        ids = request.data.get('ids', [])
+        if not ids:
+            return Response({'error': 'No ids provided'}, status=status.HTTP_400_BAD_REQUEST)
+        qs = self.get_queryset().filter(id__in=ids)
+        deleted_count = 0
+        for item in qs:
+            item.delete()
+            deleted_count += 1
+        return Response({'deleted': deleted_count, 'message': f'Successfully deleted {deleted_count} roles.'}, status=status.HTTP_200_OK)
+
 
 class RoleModulePermissionViewSet(viewsets.ModelViewSet):
     queryset = RoleModulePermission.objects.all()
@@ -139,34 +151,104 @@ class RoleModulePermissionViewSet(viewsets.ModelViewSet):
         # Normal admin: only see permissions for roles in their own org + site
         profile = getattr(user, 'profile', None)
         if profile:
-            if profile.organization_id:
-                qs = qs.filter(role__organization_id=profile.organization_id)
-            if user.role == 'admin' and profile.site_id:
+            if profile.site_id:
                 qs = qs.filter(role__site_id=profile.site_id)
+            elif profile.organization_id:
+                qs = qs.filter(role__organization_id=profile.organization_id)
         return qs
 
     def create(self, request, *args, **kwargs):
-        """Validate that the role being granted permissions belongs to the admin's site."""
+        """Validate that the role being granted permissions belongs to the admin's site, and update_or_create to prevent duplicate key crashes."""
+        role_id = request.data.get('role')
+        module_key = request.data.get('module_key')
+        if not role_id or not module_key:
+            return super().create(request, *args, **kwargs)
+
+        try:
+            role = Role.objects.get(id=role_id)
+        except Role.DoesNotExist:
+            return Response({'error': 'Role not found.'}, status=status.HTTP_404_NOT_FOUND)
+
         if request.user.role != 'super_admin':
-            role_id = request.data.get('role')
-            if role_id:
-                profile = getattr(request.user, 'profile', None)
-                try:
-                    role = Role.objects.get(id=role_id)
-                    if profile:
-                        if profile.site_id and str(role.site_id) != str(profile.site_id):
-                            return Response(
-                                {'error': 'You can only set permissions for roles within your own site.'},
-                                status=status.HTTP_403_FORBIDDEN
-                            )
-                        if profile.organization_id and str(role.organization_id) != str(profile.organization_id):
-                            return Response(
-                                {'error': 'You can only set permissions for roles within your own organization.'},
-                                status=status.HTTP_403_FORBIDDEN
-                            )
-                except Role.DoesNotExist:
-                    return Response({'error': 'Role not found.'}, status=status.HTTP_404_NOT_FOUND)
-        return super().create(request, *args, **kwargs)
+            profile = getattr(request.user, 'profile', None)
+            if profile:
+                if profile.site_id and str(role.site_id) != str(profile.site_id):
+                    return Response(
+                        {'error': 'You can only set permissions for roles within your own site.'},
+                        status=status.HTTP_403_FORBIDDEN
+                    )
+                if profile.organization_id and str(role.organization_id) != str(profile.organization_id):
+                    return Response(
+                        {'error': 'You can only set permissions for roles within your own organization.'},
+                        status=status.HTTP_403_FORBIDDEN
+                    )
+
+        defaults = {
+            'can_view': request.data.get('can_view', False),
+            'can_create': request.data.get('can_create', False),
+            'can_edit': request.data.get('can_edit', False),
+            'can_delete': request.data.get('can_delete', False),
+            'can_approve': request.data.get('can_approve', False),
+        }
+        perm, created = RoleModulePermission.objects.update_or_create(
+            role=role,
+            module_key=module_key,
+            defaults=defaults
+        )
+        sync_role_access_mapping(role)
+        serializer = self.get_serializer(perm)
+        return Response(serializer.data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    @action(detail=False, methods=['post'], url_path='bulk-save')
+    def bulk_save(self, request):
+        role_id = request.data.get('role_id') or request.data.get('role')
+        permissions_data = request.data.get('permissions', {})
+
+        if not role_id:
+            return Response({'error': 'role_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            role = Role.objects.get(id=role_id)
+        except Role.DoesNotExist:
+            return Response({'error': 'Role not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if request.user.role != 'super_admin':
+            profile = getattr(request.user, 'profile', None)
+            if profile:
+                if profile.site_id and str(role.site_id) != str(profile.site_id):
+                    return Response(
+                        {'error': 'You can only set permissions for roles within your own site.'},
+                        status=status.HTTP_403_FORBIDDEN
+                    )
+                if profile.organization_id and str(role.organization_id) != str(profile.organization_id):
+                    return Response(
+                        {'error': 'You can only set permissions for roles within your own organization.'},
+                        status=status.HTTP_403_FORBIDDEN
+                    )
+
+        from django.db import transaction
+        from access_control.models import sync_role_access_mapping
+
+        with transaction.atomic():
+            for module_key, perm in permissions_data.items():
+                RoleModulePermission.objects.update_or_create(
+                    role=role,
+                    module_key=module_key,
+                    defaults={
+                        'can_view': bool(perm.get('view') if 'view' in perm else perm.get('can_view', False)),
+                        'can_create': bool(perm.get('create') if 'create' in perm else perm.get('can_create', False)),
+                        'can_edit': bool(perm.get('edit') if 'edit' in perm else perm.get('modify') if 'modify' in perm else perm.get('can_edit', False)),
+                        'can_delete': bool(perm.get('delete') if 'delete' in perm else perm.get('can_delete', False)),
+                        'can_approve': bool(perm.get('approve') if 'approve' in perm else perm.get('modify') if 'modify' in perm else perm.get('can_approve', False)),
+                    }
+                )
+            sync_role_access_mapping(role)
+
+        return Response({
+            'message': f'Successfully updated all permissions for role {role.role_name}.',
+            'role_id': role.id,
+            'role_name': role.role_name
+        }, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['post'], url_path='sync-routes')
     def sync_routes(self, request):

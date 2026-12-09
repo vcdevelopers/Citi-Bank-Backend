@@ -34,6 +34,9 @@ class Role(models.Model):
         db_table = 'roles'
         unique_together = ('role_name', 'organization', 'site')
 
+    def __str__(self):
+        return self.role_name or f"Role #{self.id}"
+
 class RoleModulePermission(models.Model):
     role = models.ForeignKey(Role, on_delete=models.CASCADE, related_name='module_permissions')
     module_key = models.CharField(max_length=100)
@@ -48,8 +51,11 @@ class RoleModulePermission(models.Model):
         db_table = 'role_module_permissions'
         unique_together = ('role', 'module_key')
 
+    def __str__(self):
+        return f"{self.role.role_name} - {self.module_key}"
 
-def sync_role_access_mapping(role):
+
+def sync_role_access_mapping(role, create_if_missing=True):
     from setups.models import RoleAccessMapping
     from django.db import transaction
     
@@ -60,6 +66,8 @@ def sync_role_access_mapping(role):
             if mappings.count() > 1:
                 RoleAccessMapping.objects.filter(role=role, department__isnull=True).exclude(id=mapping.id).delete()
         else:
+            if not create_if_missing:
+                return
             from django.db import IntegrityError
             try:
                 mapping = RoleAccessMapping.objects.create(role=role, department=None, permissions={})
@@ -85,9 +93,19 @@ from django.dispatch import receiver
 
 @receiver(post_save, sender=RoleModulePermission)
 def role_module_permission_saved(sender, instance, **kwargs):
-    sync_role_access_mapping(instance.role)
+    sync_role_access_mapping(instance.role, create_if_missing=True)
 
 @receiver(post_delete, sender=RoleModulePermission)
 def role_module_permission_deleted(sender, instance, **kwargs):
-    sync_role_access_mapping(instance.role)
+    try:
+        if not instance.role_id:
+            return
+        from setups.models import RoleAccessMapping
+        if not RoleAccessMapping.objects.filter(role_id=instance.role_id).exists():
+            return
+        if not RoleModulePermission.objects.filter(role_id=instance.role_id).exists():
+            return
+        sync_role_access_mapping(instance.role, create_if_missing=False)
+    except Exception:
+        pass
 

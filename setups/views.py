@@ -206,6 +206,8 @@ class BrandingView(APIView):
         org = None
         if profile and profile.organization_id:
             org = Organization.objects.filter(id=profile.organization_id).first()
+        elif profile and getattr(profile, 'site', None) and getattr(profile.site, 'organization_id', None):
+            org = Organization.objects.filter(id=profile.site.organization_id).first()
         if not org:
             org = Organization.objects.first()
 
@@ -214,11 +216,6 @@ class BrandingView(APIView):
             if brand_name:
                 org.company_name = brand_name
                 update_fields.append('company_name')
-                try:
-                    org.name = brand_name
-                    update_fields.append('name')
-                except Exception:
-                    pass
             if brand_logo is not None:
                 org.logo = brand_logo
                 update_fields.append('logo')
@@ -233,4 +230,41 @@ class BrandingView(APIView):
             "brand_name": brand_name or (org.company_name if org else "CitiBank CampusSpend"),
             "brand_logo": brand_logo if brand_logo is not None else (org.logo if org else ""),
             "tagline": tagline
+        })
+
+
+class TenderingConfigView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def _get_site_id(self, request):
+        if request.user.role == 'super_admin':
+            return request.query_params.get('site_id') or request.data.get('site_id')
+        profile = getattr(request.user, 'profile', None)
+        return getattr(profile, 'site_id', None) if profile else None
+
+    def get(self, request):
+        from .models import TenderingConfig
+        site_id = self._get_site_id(request)
+        config = TenderingConfig.objects.filter(site_id=site_id).first() if site_id else TenderingConfig.objects.filter(site__isnull=True).first()
+        return Response({
+            "sealed_bidding_enabled": bool(config.sealed_bidding_enabled) if config else False,
+            "has_open_code": bool(config and config.tender_open_code),
+            "site_id": site_id,
+        })
+
+    def post(self, request):
+        from .models import TenderingConfig
+        site_id = self._get_site_id(request)
+        config, _ = TenderingConfig.objects.get_or_create(site_id=site_id)
+        if 'sealed_bidding_enabled' in request.data:
+            config.sealed_bidding_enabled = bool(request.data.get('sealed_bidding_enabled'))
+        new_code = (request.data.get('tender_open_code') or '').strip()
+        if new_code:
+            config.tender_open_code = new_code
+        config.save()
+        return Response({
+            "message": "Tendering & Auction settings saved.",
+            "sealed_bidding_enabled": config.sealed_bidding_enabled,
+            "has_open_code": bool(config.tender_open_code),
+            "site_id": site_id,
         })

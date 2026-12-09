@@ -19,11 +19,18 @@ class WorkflowAbstractModel(models.Model):
 
 
 class WorkflowRule(models.Model):
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='workflow_rules')
     module = models.CharField(max_length=100) # 'indents', 'payments'
     min_amount = models.DecimalField(max_digits=15, decimal_places=2, default=0.00)
     max_amount = models.DecimalField(max_digits=15, decimal_places=2, default=999999999.99)
     department_id = models.IntegerField(blank=True, null=True)
-    required_role_name = models.CharField(max_length=100)
+    required_role_name = models.CharField(max_length=100, blank=True, default='')
+    stage_name = models.CharField(max_length=100, blank=True, null=True)
+    stage_slug = models.CharField(max_length=100, blank=True, null=True)
+    assignment_type = models.CharField(max_length=50, default='role') # 'role', 'reporting_manager', 'permission'
+    required_permission = models.CharField(max_length=100, blank=True, null=True)
+    execution_type = models.CharField(max_length=50, default='sequential') # 'sequential', 'parallel'
+    parallel_group = models.CharField(max_length=50, blank=True, null=True)
     step_sequence = models.IntegerField(default=1)
     sla_hours = models.IntegerField(default=24)
     conditional_type = models.CharField(max_length=100, default='always') # 'always', 'capex_only', 'opex_only'
@@ -33,6 +40,7 @@ class WorkflowRule(models.Model):
         db_table = 'workflow_rules'
 
 class WorkflowInstance(models.Model):
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='workflow_instances')
     module = models.CharField(max_length=100)
     entity_id = models.CharField(max_length=100)
     status = models.CharField(max_length=50, default='pending')
@@ -47,6 +55,12 @@ class WorkflowStep(models.Model):
     instance = models.ForeignKey(WorkflowInstance, on_delete=models.CASCADE, db_column='instance_id')
     step_sequence = models.IntegerField()
     assigned_role_name = models.CharField(max_length=100)
+    stage_name = models.CharField(max_length=100, blank=True, null=True)
+    stage_slug = models.CharField(max_length=100, blank=True, null=True)
+    assignment_type = models.CharField(max_length=50, default='role')
+    required_permission = models.CharField(max_length=100, blank=True, null=True)
+    execution_type = models.CharField(max_length=50, default='sequential')
+    parallel_group = models.CharField(max_length=50, blank=True, null=True)
     assigned_user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, db_column='assigned_user_id', related_name='assigned_steps')
     status = models.CharField(max_length=50, default='pending') # 'pending', 'approved', 'rejected', 'escalated'
     sla_hours = models.IntegerField(default=24)

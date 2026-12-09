@@ -3,20 +3,27 @@ from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from django.utils import timezone
+from utils.site_isolation import SiteIsolationMixin
 from .models import WorkflowInstance, WorkflowStep, WorkflowRule
 from .serializers import WorkflowInstanceSerializer, WorkflowStepSerializer, WorkflowRuleSerializer
-from .engine import initialize_workflow, action_workflow_step, get_document
+from .engine import initialize_workflow, action_workflow_step, get_document, can_user_action_step, get_user_role_name
 
-class WorkflowViewSet(viewsets.ModelViewSet):
+class WorkflowViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = WorkflowInstance.objects.all()
     serializer_class = WorkflowInstanceSerializer
     permission_classes = [IsAuthenticated]
 
     @action(detail=False, methods=['get'])
     def pending(self, request):
-        role = request.user.role
-        
-        steps = WorkflowStep.objects.filter(assigned_role_name=role, status='pending')
+        user = request.user
+        all_pending = WorkflowStep.objects.select_related('instance').filter(status='pending')
+        if user.role != 'super_admin':
+            profile = getattr(user, 'profile', None)
+            if not profile or not profile.site_id:
+                return Response([])
+            all_pending = all_pending.filter(instance__site_id=profile.site_id)
+
+        steps = [s for s in all_pending if can_user_action_step(request.user, s)]
         
         # Enrich the steps with entity details
         enriched_data = []
@@ -190,26 +197,64 @@ class WorkflowViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def escalate(self, request):
-        overdue_steps = WorkflowStep.objects.filter(status='pending', due_at__lt=timezone.now())
+        overdue_steps = WorkflowStep.objects.select_related('instance', 'assigned_user__profile__reporting_manager').filter(
+            status='pending', due_at__lt=timezone.now()
+        )
         count = 0
         for step in overdue_steps:
             step.status = 'escalated'
-            hierarchy = {
-                'store_keeper': 'procurement_executive',
-                'procurement_executive': 'procurement_manager',
-                'procurement_manager': 'cxo',
-                'finance_executive': 'finance_manager',
-                'finance_manager': 'cxo',
-                'site_engineer': 'facility_manager',
-                'facility_manager': 'project_head'
-            }
-            next_role = hierarchy.get(step.assigned_role_name, 'cxo')
-            step.escalated_to_role = next_role
+            next_role = None
+
+            # 1. Prefer next step defined in dynamic WorkflowRule for this module and site
+            rules_qs = WorkflowRule.objects.filter(
+                module=step.instance.module,
+                step_sequence__gt=step.step_sequence
+            )
+            if step.instance and step.instance.site_id:
+                site_rules = rules_qs.filter(site_id=step.instance.site_id)
+                if site_rules.exists():
+                    rules_qs = site_rules
+                else:
+                    rules_qs = rules_qs.filter(site__isnull=True)
+            else:
+                rules_qs = rules_qs.filter(site__isnull=True)
+
+            next_rule = rules_qs.order_by('step_sequence').first()
+            if next_rule and next_rule.required_role_name:
+                next_role = next_rule.required_role_name
+
+            # 2. Fallback to assigned user's reporting manager role
+            if not next_role and step.assigned_user:
+                profile = getattr(step.assigned_user, 'profile', None)
+                mgr = getattr(profile, 'reporting_manager', None) if profile else None
+                if mgr:
+                    next_role = get_user_role_name(mgr)
+
+            # 3. Fallback to next higher approval_limit role in RBAC Role table within same site
+            if not next_role:
+                try:
+                    from access_control.models import Role
+                    cur_role = Role.objects.filter(role_name=step.assigned_role_name).first()
+                    cur_limit = cur_role.approval_limit if cur_role else 0
+                    higher_role_qs = Role.objects.filter(
+                        status='Active', approval_limit__gt=cur_limit
+                    )
+                    if step.instance and step.instance.site_id:
+                        site_roles = higher_role_qs.filter(site_id=step.instance.site_id)
+                        if site_roles.exists():
+                            higher_role_qs = site_roles
+                    higher_role = higher_role_qs.order_by('approval_limit').first()
+                    if higher_role:
+                        next_role = higher_role.role_name
+                except Exception:
+                    pass
+
+            step.escalated_to_role = next_role or 'super_admin'
             step.save()
             count += 1
         return Response({"message": f"Escalated {count} overdue steps."})
 
-class WorkflowRuleViewSet(viewsets.ModelViewSet):
+class WorkflowRuleViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
     queryset = WorkflowRule.objects.all().order_by('module', 'step_sequence')
     serializer_class = WorkflowRuleSerializer
     permission_classes = [IsAuthenticated]

@@ -1,7 +1,9 @@
 from django.db import models
+from workflows.models import WorkflowAbstractModel
 
 class Item(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='items')
     name = models.CharField(max_length=255)
     type = models.CharField(max_length=50) # 'spare', 'consumable', 'service'
     category = models.CharField(max_length=100)
@@ -16,8 +18,9 @@ class Item(models.Model):
     class Meta:
         db_table = 'items'
 
-class GRN(models.Model):
+class GRN(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='grns')
     po_id = models.CharField(max_length=50) # references purchase_orders.id
     received_date = models.DateField()
     received_by = models.CharField(max_length=100)
@@ -36,8 +39,9 @@ class GRN(models.Model):
     class Meta:
         db_table = 'grns'
 
-class ProductInspection(models.Model):
+class ProductInspection(WorkflowAbstractModel):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='product_inspections')
     po_id = models.CharField(max_length=50) # references purchase_orders.id
     vendor_name = models.CharField(max_length=255, blank=True, default='')
     received_date = models.DateField()
@@ -56,6 +60,7 @@ class ProductInspection(models.Model):
 
 class StockTransfer(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='stock_transfers')
     from_location = models.CharField(max_length=100)
     to_location = models.CharField(max_length=100)
     items = models.JSONField(default=list)
@@ -71,6 +76,7 @@ class StockTransfer(models.Model):
 
 class MaterialIssue(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='material_issues')
     items = models.JSONField(default=list)
     issued_to = models.CharField(max_length=100)
     issued_date = models.DateField()
@@ -88,6 +94,7 @@ class MaterialIssue(models.Model):
 
 class ScrapDisposal(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='scrap_disposals')
     items = models.JSONField(default=list)
     total_value = models.DecimalField(max_digits=15, decimal_places=2, default=0.00)
     disposal_date = models.DateField()
@@ -102,6 +109,7 @@ class ScrapDisposal(models.Model):
 
 class GoodsDispatchNote(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='goods_dispatch_notes')
     grn_id = models.CharField(max_length=50)
     destination = models.CharField(max_length=255)
     items = models.JSONField(default=list)
@@ -113,6 +121,7 @@ class GoodsDispatchNote(models.Model):
 
 class ReturnToVendor(models.Model):
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='returns_to_vendor')
     grn_id = models.CharField(max_length=50)
     vendor_reference = models.CharField(max_length=255)
     items = models.JSONField(default=list)
@@ -140,6 +149,7 @@ class StockLedger(models.Model):
         ('SYSTEM', 'System Entry'),
     ]
     id = models.CharField(max_length=50, primary_key=True)
+    site = models.ForeignKey('organizations.Site', on_delete=models.CASCADE, null=True, blank=True, related_name='stock_ledger_entries')
     transaction_type = models.CharField(max_length=50, choices=TRANSACTION_TYPES)
     source_type = models.CharField(max_length=50, choices=SOURCE_TYPES, blank=True, null=True)
     source_id = models.CharField(max_length=50, blank=True, null=True)

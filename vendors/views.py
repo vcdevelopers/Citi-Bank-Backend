@@ -21,12 +21,35 @@ class VendorViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, RBACPermission]
 
     def get_queryset(self):
-        queryset = Vendor.objects.all()
+        user = self.request.user
+        queryset = Vendor.objects.all().select_related('site')
         category = self.request.query_params.get('category')
         if category:
             from django.db.models import Q
             queryset = queryset.filter(Q(category__iexact=category) | Q(is_universal_vendor=True))
-        return queryset
+
+        if not user or not user.is_authenticated:
+            return queryset.none()
+
+        from django.db.models import Q
+        if getattr(user, 'role', None) == 'super_admin':
+            site_id = self.request.query_params.get('site_id') or self.request.query_params.get('site')
+            if site_id:
+                return queryset.filter(Q(site_id=site_id) | Q(is_universal_vendor=True))
+            return queryset
+
+        profile = getattr(user, 'profile', None)
+        user_site_id = getattr(profile, 'site_id', None) if profile else None
+        query_site = self.request.query_params.get('site_id') or self.request.query_params.get('site')
+        active_site_id = user_site_id or query_site
+
+        if active_site_id:
+            # When within a site, vendors for that site + universal vendors are returned
+            return queryset.filter(
+                Q(site_id=active_site_id) | Q(is_universal_vendor=True)
+            )
+        else:
+            return queryset.filter(is_universal_vendor=True)
 
     def create(self, request, *args, **kwargs):
         email = request.data.get('email')
@@ -37,14 +60,31 @@ class VendorViewSet(viewsets.ModelViewSet):
         if not email or not name:
             return Response({'error': 'Name and Email are required fields'}, status=status.HTTP_400_BAD_REQUEST)
 
+        user_obj = request.user
+        profile = getattr(user_obj, 'profile', None)
+        user_site_id = getattr(profile, 'site_id', None) if profile else None
+
+        # When a vendor is added within a site, it is considered for that site only!
+        if getattr(user_obj, 'role', None) == 'super_admin':
+            is_universal = bool(request.data.get('is_universal_vendor', False))
+            target_site_id = None if is_universal else (request.data.get('site_id') or request.data.get('site'))
+        else:
+            target_site_id = user_site_id or request.data.get('site_id') or request.data.get('site')
+            is_universal = False
+
         from rest_framework.exceptions import ValidationError
+        from django.db.models import Q
         errors = {}
-        if Vendor.objects.filter(email=email).exists():
-            errors['email'] = 'A vendor with this email already exists.'
-        if gst_number and Vendor.objects.filter(gst_number=gst_number).exists():
-            errors['gst_number'] = 'A vendor with this GST number already exists.'
-        if pan and Vendor.objects.filter(pan=pan).exists():
-            errors['pan'] = 'A vendor with this PAN number already exists.'
+
+        # Scoped duplicate checks: check within the target site or universal vendors
+        dup_filter = Q(site_id=target_site_id) | Q(is_universal_vendor=True) if target_site_id else Q(is_universal_vendor=True)
+
+        if Vendor.objects.filter(Q(email=email) & dup_filter).exists():
+            errors['email'] = 'A vendor with this email already exists for this site.'
+        if gst_number and Vendor.objects.filter(Q(gst_number=gst_number) & dup_filter).exists():
+            errors['gst_number'] = 'A vendor with this GST number already exists for this site.'
+        if pan and Vendor.objects.filter(Q(pan=pan) & dup_filter).exists():
+            errors['pan'] = 'A vendor with this PAN number already exists for this site.'
             
         if errors:
             raise ValidationError(errors)
@@ -52,7 +92,8 @@ class VendorViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             vendor_id = request.data.get('id') or f"V{int(datetime.now().timestamp())}"
             
-            temp_password = "Demo@123"
+            custom_password = (request.data.get('password') or '').strip()
+            temp_password = custom_password if custom_password else "Demo@123"
 
             from users.models import User, UserProfile
             user = User.objects.filter(email=email).first()
@@ -69,13 +110,28 @@ class VendorViewSet(viewsets.ModelViewSet):
                 user.force_password_change = False
                 user.save()
                 
-                profile, _ = UserProfile.objects.get_or_create(user=user, defaults={'role_name': 'vendor'})
-                profile.is_active = True
-                profile.save()
+                profile_obj, _ = UserProfile.objects.get_or_create(user=user, defaults={'role_name': 'vendor', 'site_id': target_site_id})
+                profile_obj.is_active = True
+                if target_site_id:
+                    profile_obj.site_id = target_site_id
+                profile_obj.save()
 
-            serializer = self.get_serializer(data=request.data)
+            data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+            if not data.get('id'):
+                data['id'] = vendor_id
+            if not data.get('compliance_expiry'):
+                from datetime import timedelta
+                data['compliance_expiry'] = (datetime.now().date() + timedelta(days=365)).isoformat()
+
+            serializer = self.get_serializer(data=data)
             serializer.is_valid(raise_exception=True)
-            vendor = serializer.save(id=vendor_id, user_id=str(user.id), onboarding_status='Account Created')
+            vendor = serializer.save(
+                id=vendor_id,
+                user_id=str(user.id),
+                onboarding_status='Account Created',
+                site_id=target_site_id,
+                is_universal_vendor=is_universal
+            )
 
             from .models import AuditLog
             AuditLog.objects.create(
@@ -129,18 +185,73 @@ class VendorViewSet(viewsets.ModelViewSet):
         email = self.request.data.get('email')
 
         from rest_framework.exceptions import ValidationError
+        from django.db.models import Q
         errors = {}
-        if email and Vendor.objects.filter(email=email).exclude(id=instance.id).exists():
-            errors['email'] = 'A vendor with this email already exists.'
-        if gst_number and Vendor.objects.filter(gst_number=gst_number).exclude(id=instance.id).exists():
-            errors['gst_number'] = 'A vendor with this GST number already exists.'
-        if pan and Vendor.objects.filter(pan=pan).exclude(id=instance.id).exists():
-            errors['pan'] = 'A vendor with this PAN number already exists.'
+        target_site_id = instance.site_id
+        dup_filter = Q(site_id=target_site_id) | Q(is_universal_vendor=True) if target_site_id else Q(is_universal_vendor=True)
+
+        if email and Vendor.objects.filter(Q(email=email) & dup_filter).exclude(id=instance.id).exists():
+            errors['email'] = 'A vendor with this email already exists for this site.'
+        if gst_number and Vendor.objects.filter(Q(gst_number=gst_number) & dup_filter).exclude(id=instance.id).exists():
+            errors['gst_number'] = 'A vendor with this GST number already exists for this site.'
+        if pan and Vendor.objects.filter(Q(pan=pan) & dup_filter).exclude(id=instance.id).exists():
+            errors['pan'] = 'A vendor with this PAN number already exists for this site.'
             
         if errors:
             raise ValidationError(errors)
 
-        vendor = serializer.save()
+        update_kwargs = {}
+        if getattr(self.request.user, 'role', None) != 'super_admin':
+            profile = getattr(self.request.user, 'profile', None)
+            if profile and profile.site_id:
+                update_kwargs['site_id'] = profile.site_id
+                update_kwargs['is_universal_vendor'] = False
+
+        vendor = serializer.save(**update_kwargs)
+
+        # Automatically synchronize corresponding User account
+        try:
+            from users.models import User, UserProfile
+            user = None
+            if vendor.user_id:
+                user = User.objects.filter(id=vendor.user_id).first()
+            if not user and instance.email:
+                user = User.objects.filter(email=instance.email).first()
+            if not user and vendor.email:
+                user = User.objects.filter(email=vendor.email).first()
+
+            if user:
+                user.email = vendor.email
+                user.name = vendor.name
+                user.is_active = (vendor.status == 'active')
+                user.save()
+                profile_obj, _ = UserProfile.objects.get_or_create(user=user, defaults={'role_name': 'vendor', 'site_id': vendor.site_id})
+                profile_obj.site_id = vendor.site_id
+                profile_obj.is_active = (vendor.status == 'active')
+                profile_obj.save()
+                if vendor.user_id != str(user.id):
+                    vendor.user_id = str(user.id)
+                    vendor.save(update_fields=['user_id'])
+            else:
+                custom_password = (request.data.get('password') or '').strip()
+                temp_password = custom_password if custom_password else "Demo@123"
+                new_user = User.objects.create_user(
+                    email=vendor.email,
+                    name=vendor.name,
+                    role='vendor',
+                    force_password_change=False,
+                    is_active=(vendor.status == 'active')
+                )
+                new_user.set_password(temp_password)
+                new_user.save()
+                prof, _ = UserProfile.objects.get_or_create(user=new_user, defaults={'role_name': 'vendor', 'site_id': vendor.site_id})
+                prof.site_id = vendor.site_id
+                prof.is_active = (vendor.status == 'active')
+                prof.save()
+                vendor.user_id = str(new_user.id)
+                vendor.save(update_fields=['user_id'])
+        except Exception as sync_err:
+            print("Error syncing vendor user:", sync_err)
         
         from .models import AuditLog
         AuditLog.objects.create(
@@ -158,7 +269,8 @@ class VendorViewSet(viewsets.ModelViewSet):
         from users.models import User
         user = User.objects.filter(email=vendor.email).first()
         if not user:
-            temp_password = "Demo@123"
+            custom_password = (request.data.get('password') or '').strip()
+            temp_password = custom_password if custom_password else "Demo@123"
             user = User.objects.create_user(
                 email=vendor.email,
                 name=vendor.name,
@@ -171,7 +283,8 @@ class VendorViewSet(viewsets.ModelViewSet):
             user.force_password_change = False
             user.save()
         else:
-            temp_password = "Demo@123"
+            custom_password = (request.data.get('password') or '').strip()
+            temp_password = custom_password if custom_password else "Demo@123"
             print("PASSWORD USED:", temp_password)
             user.set_password(temp_password)
             user.force_password_change = False
@@ -218,7 +331,8 @@ class VendorViewSet(viewsets.ModelViewSet):
         if not user:
             return Response({"error": "No user account linked to this vendor"}, status=status.HTTP_404_NOT_FOUND)
 
-        temp_password = "Demo@123"
+        custom_password = (request.data.get('password') or '').strip()
+        temp_password = custom_password if custom_password else "Demo@123"
 
         print("PASSWORD USED:", temp_password)
         user.set_password(temp_password)

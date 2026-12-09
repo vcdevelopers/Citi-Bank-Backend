@@ -51,6 +51,7 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'utils.error_middleware.StandardErrorResponseMiddleware',
 ]
 
 ROOT_URLCONF = 'myproject.urls'
@@ -81,6 +82,9 @@ if USE_SQLITE:
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
             'NAME': BASE_DIR / 'db.sqlite3',
+            'OPTIONS': {
+                'timeout': 30,
+            },
         }
     }
 else:
@@ -152,6 +156,7 @@ REST_FRAMEWORK = {
         'utils.renderers.XLSXRenderer',
         'utils.renderers.CSVRenderer',
     ),
+    'EXCEPTION_HANDLER': 'utils.error_handler.custom_exception_handler',
 }
 
 # JWT Config
