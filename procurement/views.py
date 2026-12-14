@@ -2845,6 +2845,51 @@ class AuctionViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
             return qs.filter(id__in=matched_ids)
         return super().get_queryset()
 
+    def _notify_invited_vendors(self, auction, event_type='invited'):
+        try:
+            from core.models import Notification
+            from vendors.models import Vendor
+            from django.contrib.auth import get_user_model
+            User = get_user_model()
+
+            v_list = auction.vendors or []
+            vendor_ids = [
+                str(v.get('vendor_id') or v.get('vendorId'))
+                for v in v_list
+                if isinstance(v, dict) and (v.get('vendor_id') or v.get('vendorId'))
+            ]
+            if not vendor_ids:
+                return
+
+            vendor_emails = list(
+                Vendor.objects.filter(id__in=vendor_ids)
+                .exclude(email__isnull=True)
+                .exclude(email__exact='')
+                .values_list('email', flat=True)
+            )
+            if not vendor_emails:
+                return
+
+            users = User.objects.filter(email__in=vendor_emails)
+            if event_type == 'live':
+                title = f"Auction Live Now: {auction.title}"
+                message = f"Auction {auction.id} ({auction.title}) is now LIVE! Enter the auction room to place your bids."
+            else:
+                start_str = auction.start_time.strftime('%d %b %Y, %I:%M %p') if auction.start_time else 'Scheduled'
+                title = f"Auction Invitation: {auction.title}"
+                message = f"You are invited to participate in auction {auction.id} ({auction.title}). Mode: {auction.auction_mode}. Starts: {start_str}."
+
+            for u in users:
+                Notification.objects.create(
+                    user=u,
+                    title=title,
+                    message=message,
+                    link_url="/procurement/auctions",
+                    is_read=False,
+                )
+        except Exception:
+            pass
+
     def perform_create(self, serializer):
         user = self.request.user
         extra_kwargs = {'created_by': user.email}
@@ -2856,7 +2901,8 @@ class AuctionViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
             req_site = self.request.data.get('site_id') or self.request.data.get('site')
             if req_site:
                 extra_kwargs['site_id'] = req_site
-        serializer.save(**extra_kwargs)
+        auction = serializer.save(**extra_kwargs)
+        self._notify_invited_vendors(auction, 'invited')
 
     @action(detail=True, methods=['post'])
     def start(self, request, pk=None):
@@ -2869,6 +2915,7 @@ class AuctionViewSet(SiteIsolationMixin, viewsets.ModelViewSet):
         if not auction.started_at:
             auction.started_at = dj_tz.now()
         auction.save()
+        self._notify_invited_vendors(auction, 'live')
         return Response(self.get_serializer(auction).data)
 
     @action(detail=True, methods=['post'])

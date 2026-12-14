@@ -33,8 +33,11 @@ def check_user_feature_permission(user, feature_key, action):
 
     # 1. Direct modern granular check: RoleModulePermission
     if role_obj:
-        mod_perm = RoleModulePermission.objects.filter(role=role_obj, module_key=feature_key).first()
-        if mod_perm:
+        keys_to_check = [feature_key]
+        if feature_key == 'procurement:qc':
+            keys_to_check = ['procurement:qc', 'procurement:qc_checklists', 'procurement:inspections']
+        mod_perms = RoleModulePermission.objects.filter(role=role_obj, module_key__in=keys_to_check)
+        for mod_perm in mod_perms:
             if action == 'view' and mod_perm.can_view:
                 return True
             if action == 'create' and mod_perm.can_create:

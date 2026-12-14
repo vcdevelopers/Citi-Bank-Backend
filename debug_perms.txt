@@ -1,7 +1,7 @@
-Role: admin
+Role: Finance Role
 Site CFG: {"reports:dashboard": true, "procurement:indents": true, "procurement:indents_create": true, "procurement:indents_my": true, "procurement:rfqs": true, "procurement:rfqs_comparison": true, "procurement:rfqs_vendor": true, "procurement:rfqs_quote": true, "procurement:orders": true, "procurement:vendors": true, "procurement:contracts": true, "procurement:approvals": true, "procurement:items": true, "procurement:inventory_master": true, "procurement:inventory": true, "procurement:inspections": true, "procurement:grn": true, "procurement:inventory_issue": true, "procurement:inventory_gdn": true, "procurement:inventory_transfer": true, "procurement:inventory_disposal": true, "procurement:inventory_rtv": true, "procurement:qc_checklists": true, "procurement:billing": true, "procurement:billing_approvals": true, "procurement:payment_proposals": true, "procurement:payments": true, "procurement:budgets": true, "procurement:expenses": true, "reports:reports": true, "reports:inventory_reports": true, "reports:invoice_reports": true, "reports:audit_reports": true, "reports:ai": true, "core:branding": true, "core:users": true, "core:settings": true, "core:workflows": true, "core:departments": true, "core:documentation": true, "core:dashboard": true, "dashboard": true, "core:tendering_settings": true, "procurement:auctions": true}
 Final Perms: {
-  "core:dashboard": {
+  "reports:dashboard": {
     "view": true,
     "create": true,
     "edit": true,
@@ -9,158 +9,158 @@ Final Perms: {
     "approve": true
   },
   "procurement:indents": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:indents_create": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:indents_my": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:rfqs": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:rfqs_comparison": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:rfqs_vendor": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:rfqs_quote": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:orders": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:vendors": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:contracts": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:approvals": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:items": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inventory_master": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inventory": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inspections": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:grn": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inventory_issue": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inventory_gdn": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inventory_transfer": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inventory_disposal": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:inventory_rtv": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:qc_checklists": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "procurement:billing": {
     "view": true,
@@ -240,66 +240,53 @@ Final Perms: {
     "approve": true
   },
   "core:branding": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "core:users": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "core:settings": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "core:workflows": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "core:departments": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
   "core:documentation": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "view": false,
+    "create": false,
+    "edit": false,
+    "delete": false,
+    "approve": false
   },
-  "reports:dashboard": {
+  "core:dashboard": {
     "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
-  },
-  "procurement:auctions": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
-  },
-  "core:tendering_settings": {
-    "view": true,
-    "create": true,
-    "edit": true,
-    "delete": true,
-    "approve": true
+    "create": false,
+    "edit": false,
+    "modify": false,
+    "cancel": false,
+    "delete": false
   }
 }
